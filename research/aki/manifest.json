@@ -1,0 +1,72 @@
+{
+  "topic": "acute kidney injury (AKI · CX-008 · KDIGO / Cisplatin & ICI Nephritis / Obstructive Nephropathy / CRRT)",
+  "year": "2026",
+  "snapshotDate": "2026-11-27",
+  "tool": "unified-trial-mcp @ /Users/qinxiaoqiang/Downloads/unified_search_trials/dist/src/cli/main.js",
+  "queries": [
+    {
+      "keyword": "acute kidney injury",
+      "note": "急性肾损伤核心英文标准名"
+    },
+    {
+      "keyword": "cisplatin acute kidney injury OR nephrotoxicity",
+      "note": "顺铂及抗肿瘤药物肾毒性所致急性肾损伤"
+    },
+    {
+      "keyword": "immune checkpoint inhibitor nephritis OR acute interstitial nephritis",
+      "note": "免疫检查点抑制剂（ICI）相关免疫性肾炎/急性间质性肾炎（AIN）"
+    },
+    {
+      "keyword": "continuous renal replacement therapy OR CRRT acute kidney injury",
+      "note": "连续性肾脏替代治疗（CRRT）与重症急性肾损伤"
+    },
+    {
+      "keyword": "急性肾损伤",
+      "note": "中文标准名"
+    }
+  ],
+  "perSourceLimit": 25,
+  "recordCount": 94,
+  "relevantCount": 23,
+  "dbCount": 94,
+  "sourceStatusRows": 35,
+  "channels": [
+    {
+      "sourceId": "chinadrugtrials",
+      "state": "NEEDS_SETUP"
+    },
+    {
+      "sourceId": "xyb_chinadrugtrials_archive",
+      "state": "NEEDS_SETUP"
+    },
+    {
+      "sourceId": "chictr_online",
+      "state": "FAILED"
+    },
+    {
+      "sourceId": "chictr_pancreatic_archive",
+      "state": "NEEDS_SETUP"
+    },
+    {
+      "sourceId": "ctv",
+      "state": "SUCCESS"
+    },
+    {
+      "sourceId": "ictrp",
+      "state": "NEEDS_SETUP"
+    }
+  ],
+  "honesty": {
+    "offlineCorpora": "仅记录真实 MCP 在线通道终态，FAILED/TIMEOUT 不计入已查过",
+    "statusWording": "登记 ≠ 有效 ≠ 安全 ≠ 可入组；状态一律\"登记状态，未核实\"",
+    "mergeRule": "仅同一登记号（NCT/ChiCTR/CDE 等）合并，其余并排保留来源"
+  },
+  "files": {
+    "trials-2026.jsonl": {
+      "sha256": "3a1756611ddeeeb2c6aa2cf961d09fcfa4018b1ffdcafd35f08fe471f3338778"
+    },
+    "aki_trials_2026.sqlite": {
+      "sha256": "9c97be0bbf149cf9767f75decd292f694f18c26b0c68dd84f88fc254f45bb127"
+    }
+  }
+}

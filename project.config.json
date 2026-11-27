@@ -1,0 +1,18 @@
+{
+  "packageName": "@xyb-community/aki-workbench",
+  "title": "小护肾宝工作台 · 急性肾损伤",
+  "repository": "https://github.com/xyb-openharness-dsh-plugins/aki-workbench",
+  "description": "急性肾损伤（AKI · CX-008）患者与照护者工作台：KDIGO客观要素与三因排查、NSAIDs与高钾双红线、肌酐/eGFR/血钾趋势、激素与梗阻解除泳道及临床研究匹配",
+  "slug": "aki",
+  "targetUsers": "抗肿瘤药物/免疫治疗/尿路梗阻诱发急性肾损伤（AKI）的患者及照护者",
+  "scenario": "KDIGO要素与肾前/肾性/肾后性排查、NSAIDs与高钾红线监测、肌酐/eGFR/尿量恢复追踪、临床研究线索核对",
+  "completion": "M0-M7 全周期可安装交付并跑通数据目录、临床研究、档案新建与 MinerU 解析闭环",
+  "coreFlow": [
+    "KDIGO要素与三因排查建档",
+    "肌酐eGFR与血钾双轨监测",
+    "激素水化与梗阻解除随访",
+    "临床研究匹配与肾科沟通清单"
+  ],
+  "layoutMode": "business-first",
+  "businessWidth": 0.65
+}

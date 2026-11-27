@@ -1,0 +1,1176 @@
+/* 小护肾宝（AkiPal）· 急性肾损伤（AKI · CX-008）工作台 · 核心交互应用 */
+(function (global) {
+  'use strict';
+
+  var APP_INFO = { version: 'v0.1.0', build: '2026-11-27' };
+  var D = global.DEMO_DATA;
+  var MAX_CHART_METRICS = 3;
+
+  var ROUTES = ['dashboard', 'workup', 'metrics', 'timeline', 'care', 'clinical', 'mind', 'reports'];
+  var ROUTE_LABELS = {
+    dashboard: '看板',
+    workup: 'KDIGO 与三因排查',
+    metrics: '肾功与离散指标',
+    timeline: '一图秀',
+    care: '干预与双红线',
+    clinical: '临床研究',
+    mind: '照护与日记',
+    reports: '报告与设置'
+  };
+
+  var HOME_EXACT = /^(\/Users\/[^/]+|\/home\/[^/]+|\/root|[A-Za-z]:\\Users\\[^\\]+)$/i;
+  var FORBIDDEN_DIR = /((Desktop|桌面)$|(Downloads?|下载(夹)?)$|^(\/tmp|\/private\/tmp|\/var\/folders\/|\/private\/var\/folders\/))/i;
+  function isForbiddenDir(dir) {
+    var clean = String(dir || '').trim().replace(/\/+$/, '');
+    if (!clean || clean === '/') return true;
+    return HOME_EXACT.test(clean) || FORBIDDEN_DIR.test(clean);
+  }
+
+  var state = {
+    page: 'dashboard',
+    clinicalSub: 'match',
+    reportsSub: 'archive',
+    mindSub: 'feel',
+    activeProfileKey: 'aki-a',
+    profiles: D.clone(D.PROFILES),
+    dataDir: '',
+    dataDirSource: 'unmounted',
+    selectedMetrics: ['scr', 'potassium', 'oliguria_flag'],
+    showTxLane: true,
+    flippedCards: {},
+    expandedFolds: { 'ta-1': true, 'ta-2': true, 'tb-1': true, 'tb-2': true },
+    pinnedPoint: null,
+    searchKw: '',
+    searchType: 'ALL',
+    preferInterventionalOnly: false,
+    dismissedTrials: {},
+    importCandidates: [],
+    lastBatchId: null,
+    modalOpen: null
+  };
+
+  function apiBase() {
+    var b = global.AKI_API_BASE;
+    if (b === undefined || b === null) return null;
+    return String(b).trim().replace(/\/$/, '');
+  }
+
+  async function apiGet(path) {
+    var base = apiBase();
+    if (base == null) return null;
+    try {
+      var res = await fetch(base + path, { headers: { Accept: 'application/json' } });
+      var data = await res.json().catch(function () { return {}; });
+      if (!res.ok) return { ok: false, status: res.status, error: data.error || ('HTTP ' + res.status) };
+      return Object.assign({ ok: true }, data);
+    } catch (e) {
+      return { ok: false, error: e.message || '网络请求失败' };
+    }
+  }
+
+  async function apiPost(path, body) {
+    var base = apiBase();
+    if (base == null) return null;
+    try {
+      var res = await fetch(base + path, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify(body || {})
+      });
+      var data = await res.json().catch(function () { return {}; });
+      if (!res.ok) return { ok: false, status: res.status, error: data.error || ('HTTP ' + res.status) };
+      return Object.assign({ ok: true }, data);
+    } catch (e) {
+      return { ok: false, error: e.message || '网络请求失败' };
+    }
+  }
+
+  function esc(v) {
+    return String(v == null ? '' : v).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+
+  var toastTimer = null;
+  function toast(msg) {
+    var el = document.getElementById('toast-root');
+    if (!el) return;
+    el.textContent = msg;
+    el.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { el.hidden = true; }, 3200);
+  }
+
+  function currentProfile() {
+    return state.profiles[state.activeProfileKey] || Object.values(state.profiles)[0];
+  }
+
+  function sharedOnly(list) {
+    return (list || []).filter(function (x) { return !x.is_private; });
+  }
+
+  function openExternalUrl(url) {
+    if (!url) return;
+    var opened = null;
+    try { opened = global.open(url, '_blank', 'noopener'); } catch (_) {}
+    if (!opened && global.parent && global.parent !== global) {
+      global.parent.postMessage({ type: 'aki:open-external', url: url }, '*');
+    }
+  }
+
+  function sendAgentDraft(title, bodyText) {
+    var p = currentProfile();
+    var payload = {
+      type: 'aki:agent-draft',
+      title: title,
+      profileKey: p.profileKey,
+      profileName: p.name,
+      draft: bodyText + '\n\n（注：已按隐私规则自动排除私密记录；以下内容仅作整理草稿，不自动发送，请由你确认后再发送。）'
+    };
+    global.dispatchEvent(new CustomEvent('aki:agent-draft', { detail: payload }));
+    if (global.parent && global.parent !== global) {
+      global.parent.postMessage(payload, '*');
+    }
+    toast('已生成 AI 沟通草稿：' + title);
+  }
+
+  /* Fritsch-Carlson 单调三次样条平滑曲线（仅用于 chartMode === 'line' 的数值指标） */
+  function smoothPath(pts) {
+    if (!pts || pts.length === 0) return '';
+    if (pts.length === 1) return 'M ' + pts[0][0].toFixed(1) + ' ' + pts[0][1].toFixed(1);
+    if (pts.length === 2) {
+      return 'M ' + pts[0][0].toFixed(1) + ' ' + pts[0][1].toFixed(1) +
+        ' L ' + pts[1][0].toFixed(1) + ' ' + pts[1][1].toFixed(1);
+    }
+    var n = pts.length;
+    var dx = [], dy = [], m = [];
+    for (var i = 0; i < n - 1; i++) {
+      dx[i] = pts[i + 1][0] - pts[i][0];
+      dy[i] = pts[i + 1][1] - pts[i][1];
+      m[i] = dx[i] !== 0 ? dy[i] / dx[i] : 0;
+    }
+    var t = [m[0]];
+    for (var j = 1; j < n - 1; j++) {
+      if (m[j - 1] * m[j] <= 0) {
+        t[j] = 0;
+      } else {
+        var common = dx[j - 1] + dx[j];
+        t[j] = (3 * common) / ((common + dx[j]) / m[j - 1] + (common + dx[j - 1]) / m[j]);
+      }
+    }
+    t[n - 1] = m[n - 2];
+    var d = 'M ' + pts[0][0].toFixed(1) + ' ' + pts[0][1].toFixed(1);
+    for (var k = 0; k < n - 1; k++) {
+      var h = dx[k] / 3;
+      var cp1x = pts[k][0] + h;
+      var cp1y = pts[k][1] + t[k] * h;
+      var cp2x = pts[k + 1][0] - h;
+      var cp2y = pts[k + 1][1] - t[k + 1] * h;
+      d += ' C ' + cp1x.toFixed(1) + ' ' + cp1y.toFixed(1) + ', ' +
+        cp2x.toFixed(1) + ' ' + cp2y.toFixed(1) + ', ' +
+        pts[k + 1][0].toFixed(1) + ' ' + pts[k + 1][1].toFixed(1);
+    }
+    return d;
+  }
+
+  function alertBadge(code, val) {
+    if (code === 'scr') {
+      if (val >= 176) return '<span class="pill danger">明显升高 · 核对肾科评估</span>';
+      if (val > 104) return '<span class="pill warn">高于参考 · 对照基线</span>';
+      return '<span class="pill ok">参考内</span>';
+    }
+    if (code === 'egfr') {
+      if (val < 30) return '<span class="pill danger">eGFR<30 · 严格核对药量</span>';
+      if (val < 60) return '<span class="pill warn">eGFR<60 · 核对经肾药调量</span>';
+      return '<span class="pill ok">相对稳定</span>';
+    }
+    if (code === 'potassium') {
+      if (val >= 5.5) return '<span class="pill danger">K⁺≥5.5 · 高钾限钾红线</span>';
+      if (val > 5.1) return '<span class="pill warn">血钾偏高 · 控钾复查</span>';
+      if (val < 3.5) return '<span class="pill warn">血钾偏低 · 核对电解质</span>';
+      return '<span class="pill ok">参考内</span>';
+    }
+    if (code === 'urine_24h') {
+      if (val < 400) return '<span class="pill danger">少尿红线 (<400 mL)</span>';
+      if (val > 2500) return '<span class="pill warn">多尿期 · 核对补液与血钾</span>';
+      return '<span class="pill ok">尿量平稳</span>';
+    }
+    if (code === 'hco3') {
+      if (val < 20) return '<span class="pill warn">碳酸氢根偏低 · 关注酸碱</span>';
+      return '<span class="pill ok">参考内</span>';
+    }
+    if (code === 'upcr') {
+      if (val >= 500) return '<span class="pill warn">尿蛋白升高</span>';
+      if (val >= 150) return '<span class="pill accent">轻度升高</span>';
+      return '<span class="pill ok">参考内</span>';
+    }
+    if (code === 'oliguria_flag' || code === 'edema_score') {
+      if (val >= 2) return '<span class="pill danger">离散预警节点</span>';
+      if (val >= 1) return '<span class="pill warn">离散观察节点</span>';
+      return '<span class="pill ok">离散平稳</span>';
+    }
+    return '<span class="pill">已记录</span>';
+  }
+
+  var NAV_ICONS = {
+    dashboard: '<svg class="nav-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>',
+    workup: '<svg class="nav-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/><path d="M11 8v6M8 11h6"/></svg>',
+    metrics: '<svg class="nav-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 17l5-5 4 4 8-9"/><path d="M16 7h4v4"/></svg>',
+    timeline: '<svg class="nav-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4v16h18"/><path d="M7 14c2-4 4 2 6-3s4-4 6-5"/></svg>',
+    care: '<svg class="nav-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 12h6M12 9v6"/><rect x="4" y="4" width="16" height="16" rx="3"/></svg>',
+    clinical: '<svg class="nav-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3h6v5l4 9a2 2 0 0 1-1.8 3H6.8A2 2 0 0 1 5 17l4-9V3z"/></svg>',
+    mind: '<svg class="nav-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21s-7-4.5-9-9.5A5.5 5.5 0 0 1 12 6a5.5 5.5 0 0 1 9 5.5C19 16.5 12 21 12 21z"/></svg>',
+    reports: '<svg class="nav-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/></svg>'
+  };
+
+  function renderNav() {
+    var nav = document.getElementById('main-nav');
+    if (!nav) return;
+    nav.innerHTML = ROUTES.map(function (r) {
+      var active = state.page === r;
+      return '<button type="button" class="nav-btn' + (active ? ' active' : '') + '" data-nav="' + r + '" aria-current="' + (active ? 'page' : 'false') + '">' +
+        (NAV_ICONS[r] || '') + '<span>' + esc(ROUTE_LABELS[r]) + '</span></button>';
+    }).join('');
+    var bc = document.getElementById('breadcrumb');
+    if (bc) bc.textContent = ROUTE_LABELS[state.page] || '看板';
+  }
+
+  function updateChrome() {
+    var p = currentProfile();
+    var el = document.getElementById('top-status');
+    var vc = document.getElementById('ver-chip');
+    var fv = document.getElementById('footer-ver');
+    if (vc) vc.textContent = APP_INFO.version;
+    if (fv) fv.textContent = '版本 ' + APP_INFO.version + ' · 仅第①层事实与第②层解释';
+    var isDirMounted = Boolean(state.dataDir);
+    var dot = document.getElementById('dir-dot');
+    var dotTxt = document.getElementById('dir-status-text');
+    if (dot) dot.className = isDirMounted ? 'dot ok' : 'dot';
+    if (dotTxt) dotTxt.textContent = isDirMounted ? '已激活' : '未挂载';
+
+    var av = document.getElementById('profile-avatar');
+    var pn = document.getElementById('profile-name');
+    var pm = document.getElementById('profile-meta');
+    if (av) av.textContent = (p.name || '患').charAt(0);
+    if (pn) pn.textContent = p.name + '的资料';
+    if (pm) pm.textContent = (p.tag || (p.meta && p.meta.stageLabel) || '档案') + ' · ' + (p.is_demo ? '模拟资料' : '自建真实');
+
+    if (!el) return;
+    var dirTxt = state.dataDir ? state.dataDir : '未挂载';
+    var modeTxt = apiBase() != null ? '本机 SQLite 已连接' : '演示模式';
+    el.textContent = '当前档案：' + p.name + ' · 目录：' + dirTxt + ' · ' + modeTxt;
+  }
+
+  function renderDashboard(p) {
+    var reps = p.reports || [];
+    var recentDocs = reps.slice(0, 4).map(function (r) {
+      var title = r.title || '未命名材料';
+      return '<tr><td>' + esc(title) + '</td><td>' + esc(r.date) + '</td><td>' + esc(r.type) +
+        '</td><td><span class="pill ok">' + esc(r.status) + '</span></td>' +
+        '<td><button type="button" class="btn sm" data-action="view-report" data-title="' + esc(title) + '">查看</button></td></tr>';
+    }).join('');
+
+    var demoTag = p.is_demo ? '<span class="pill warn">合成示例档案 · 不可删改</span>' : '<span class="pill ok">自建真实档案</span>';
+    return '' +
+      '<div class="demo-banner">' +
+        '<span>' + esc(D.APP_INFO.notice) + '</span>' +
+        demoTag +
+      '</div>' +
+      '<section class="hero">' +
+        '<div>' +
+          '<div class="hero-eyebrow">小护肾宝 AkiPal · 急性肾损伤（AKI · CX-008）</div>' +
+          '<h1>' + esc(p.name) + '</h1>' +
+          '<p>' + esc(p.meta.stageLabel) + ' · ' + esc(p.meta.subtypeNote) + '</p>' +
+          '<div class="hero-actions">' +
+            '<button type="button" class="btn primary" data-nav="metrics">肾功与翻转指标卡</button>' +
+            '<button type="button" class="btn soft" data-nav="timeline">查看一图秀</button>' +
+            '<button type="button" class="btn" data-primer-open data-primer-entry="status-card">疾病概要（?）</button>' +
+            '<button type="button" class="btn" data-action="ask-ai-summary">带入 AI 沟通草稿</button>' +
+          '</div>' +
+          '<div data-style-picker style="margin-top:10px"></div>' +
+        '</div>' +
+        '<div class="hero-mascot">' +
+          '<strong style="font-size:13.5px;color:var(--brand)">AKI 双安全红线</strong>' +
+          '<span class="muted">1. 严禁自服 NSAIDs 止痛药 + 按 eGFR 核对药量</span>' +
+          '<span class="muted">2. 少尿/高钾期（K⁺≥5.5）严格限钾防心律失常</span>' +
+          '<span class="muted">3. 完整记录基线肌酐与肾前/肾性/肾后三因事实</span>' +
+        '</div>' +
+      '</section>' +
+      '<div class="grid three" style="margin-bottom:16px">' +
+        '<div class="card"><h3>KDIGO 要素与三因排查</h3><div style="font-size:22px;font-weight:700">' + (p.workups || []).length + ' 项</div><div class="muted">基线肌酐 · 肾前/肾性/肾后性排查台账</div></div>' +
+        '<div class="card"><h3>肾功与离散指标节点</h3><div style="font-size:22px;font-weight:700">' + (p.labs || []).length + ' 条</div><div class="muted">SCr / eGFR / K⁺ / 24h 尿量 / 少尿水肿点</div></div>' +
+        '<div class="card"><h3>待问医生清单</h3><div style="font-size:22px;font-weight:700">' + sharedOnly(p.questions).length + ' 条</div><div class="muted">已自动排除私密日记 · 一键带入 AI</div></div>' +
+      '</div>' +
+      '<div class="grid two">' +
+        '<div class="card accent">' +
+          '<h2>近期行动提示</h2>' +
+          '<ul>' + (p.actionPlan || []).map(function (a) { return '<li>' + esc(a) + '</li>'; }).join('') + '</ul>' +
+        '</div>' +
+        '<div class="card">' +
+          '<h2>最近报告与导入记录</h2>' +
+          '<div class="table-wrap"><table><thead><tr><th>材料名称</th><th>日期</th><th>类型</th><th>状态</th><th>操作</th></tr></thead><tbody>' + recentDocs + '</tbody></table></div>' +
+        '</div>' +
+      '</div>';
+  }
+
+  function renderWorkup(p) {
+    var rows = (p.workups || []).map(function (w) {
+      var cls = w.status === '已确认' ? 'ok' : 'warn';
+      return '<tr><td>' + esc(w.date) + '</td><td>' + esc(w.category) + '</td><td><strong>' + esc(w.title) + '</strong></td><td>' + esc(w.result) + '</td><td><span class="pill ' + cls + '">' + esc(w.status) + '</span></td><td>' + esc(w.source) + '</td></tr>';
+    }).join('');
+    return '<div class="card" style="margin-bottom:14px">' +
+      '<h2>新增 KDIGO 客观要素与肾前/肾性/肾后性三因排查记录</h2>' +
+      '<form id="form-workup">' +
+        '<div class="form-row">' +
+          '<label class="field">日期<input name="date" type="date" value="2026-11-27" required /></label>' +
+          '<label class="field">排查方向<select name="category"><option>KDIGO客观要素基线</option><option>三因排查·肾前性</option><option>三因排查·肾性随访</option><option>三因排查·肾后性梗阻</option><option>梗阻解除手术记录</option></select></label>' +
+          '<label class="field">项目名称<input name="title" placeholder="例如：双肾输尿管超声 或 基线肌酐对照" required /></label>' +
+          '<label class="field">状态<select name="status"><option>已确认</option><option>待确认</option></select></label>' +
+        '</div>' +
+        '<div class="form-row">' +
+          '<label class="field">结果摘要（仅抄录客观报告原话，不作自动分期）<input name="result" placeholder="填写基线 SCr、积水情况、尿沉渣或用药暴露事实" required /></label>' +
+          '<label class="field">来源机构<input name="source" placeholder="例如：肾内科/泌尿外科/超声科" value="本机录入" /></label>' +
+        '</div>' +
+        '<button type="submit" class="btn primary">保存排查记录</button>' +
+      '</form></div>' +
+      '<div class="card"><h2>KDIGO 客观要素与三因排查台账</h2>' +
+      '<div class="table-wrap"><table><thead><tr><th>日期</th><th>方向</th><th>项目</th><th>客观结果摘要</th><th>状态</th><th>来源</th></tr></thead><tbody>' + rows + '</tbody></table></div></div>';
+  }
+
+  function renderMetrics(p) {
+    var html = '<div class="card" style="margin-bottom:14px">' +
+      '<h2>新增肾功能、血钾电解质、尿量及少尿/水肿离散节点（写库闭环）</h2>' +
+      '<form id="form-lab"><div class="form-row">' +
+      '<label class="field">指标<select name="code">' + D.METRIC_DEFS.map(function (m) {
+        return '<option value="' + esc(m.code) + '">' + esc(m.title) + ' (' + esc(m.unit) + ')</option>';
+      }).join('') + '</select></label>' +
+      '<label class="field">数值<input name="value" type="number" step="0.01" required /></label>' +
+      '<label class="field">日期<input name="date" type="date" value="2026-11-27" required /></label>' +
+      '<label class="field">检测机构 / 场景<input name="org" value="本院检验科" required /></label>' +
+      '</div><button type="submit" class="btn primary">保存指标记录</button></form></div>';
+
+    D.METRIC_GROUPS.forEach(function (grp) {
+      var defs = D.METRIC_DEFS.filter(function (m) { return m.group === grp.key; });
+      var cards = defs.map(function (def) {
+        var pts = (p.labs || []).filter(function (l) { return l.code === def.code; }).sort(function (a, b) {
+          return a.date < b.date ? -1 : (a.date > b.date ? 1 : 0);
+        });
+        var latest = pts[pts.length - 1];
+        var prev = pts.length >= 2 ? pts[pts.length - 2] : null;
+        var comparable = prev && latest && prev.org === latest.org && prev.unit === latest.unit;
+        var deltaText = !latest ? '暂无记录' : (pts.length === 1 ? '单点样本' : (comparable ? ('较上次 ' + ((latest.value - prev.value) >= 0 ? '+' : '') + (latest.value - prev.value).toFixed(1) + ' ' + def.unit) : '跨机构样本（不直接相减）'));
+        var badge = latest ? alertBadge(def.code, latest.value) : '';
+        var pressed = state.flippedCards[def.code] ? 'true' : 'false';
+
+        var backVisual = '<p class="mcard-note">' + esc(def.safetyNote) + '</p>';
+        if (pts.length >= 2) {
+          var vals = pts.map(function (x) { return x.value; });
+          var mn = Math.min.apply(null, vals), mx = Math.max.apply(null, vals);
+          var span = mx - mn || 1;
+          var coords = pts.map(function (x, i) {
+            var sx = 10 + (i / (pts.length - 1)) * 160;
+            var sy = 44 - ((x.value - mn) / span) * 32;
+            return [sx, sy];
+          });
+          var geom = def.chartMode === 'dots'
+            ? coords.map(function (c) {
+                return '<line x1="' + c[0].toFixed(1) + '" y1="48" x2="' + c[0].toFixed(1) + '" y2="' + c[1].toFixed(1) + '" stroke="var(--accent)" stroke-width="1.5" stroke-dasharray="2 2" />' +
+                  '<circle cx="' + c[0].toFixed(1) + '" cy="' + c[1].toFixed(1) + '" r="3.5" fill="var(--accent)" />';
+              }).join('')
+            : '<path class="sp-line" d="' + smoothPath(coords) + '" />' +
+              coords.map(function (c) { return '<circle cx="' + c[0].toFixed(1) + '" cy="' + c[1].toFixed(1) + '" r="3" fill="var(--brand)" />'; }).join('');
+          backVisual = '<svg class="spark" viewBox="0 0 180 54">' + geom + '</svg>' +
+            '<p class="mcard-note">' + esc(def.safetyNote) + '</p>';
+        }
+
+        var extraMeta = latest && latest.drugNote ? (' · ' + latest.drugNote) : '';
+        return '<button type="button" class="mcard" data-action="flip-card" data-code="' + esc(def.code) + '" aria-pressed="' + pressed + '">' +
+          '<div class="mcard-inner">' +
+            '<div class="mface flip-front">' +
+              '<div class="mcard-head"><strong>' + esc(def.title) + '</strong>' + badge + '</div>' +
+              '<div class="mval">' + (latest ? esc(latest.value) : '—') + ' <small>' + esc(def.unit) + '</small></div>' +
+              '<div class="mmeta">参考：' + esc(def.refRange) + ' · ' + esc(deltaText) + esc(extraMeta) + '</div>' +
+              '<div class="mmeta">点击翻转查看安全核对与趋势 ↻</div>' +
+            '</div>' +
+            '<div class="mface flip-back">' +
+              '<div class="mcard-head"><strong>' + esc(def.shortTitle) + ' · 核对背板</strong><span class="pill">共 ' + pts.length + ' 点</span></div>' +
+              backVisual +
+              '<div class="mmeta">再次点击翻回正面 ↺</div>' +
+            '</div>' +
+          '</div>' +
+        '</button>';
+      }).join('');
+      html += '<section style="margin-bottom:18px"><h2>' + esc(grp.title) + '</h2><p class="muted" style="margin-top:0">' + esc(grp.desc) + '</p><div class="mgrid">' + cards + '</div></section>';
+    });
+    return html;
+  }
+
+  function renderTimeline(p) {
+    var selected = state.selectedMetrics.slice(0, MAX_CHART_METRICS);
+    var CW = 960;
+    var CH = 408;
+    var padL = 62;
+    var padR = 176; /* 硬要求：padR >= 168，完整保留右侧末端标签不截断 */
+    var padT = 88;  /* 顶部独立 3 行错行治疗泳道保留区：开关泳道不改数值曲线 y 坐标 */
+    var padB = 46;
+    var PW = CW - padL - padR;
+    var PH = CH - padT - padB;
+
+    var allPts = (p.labs || []).filter(function (l) { return selected.indexOf(l.code) >= 0; });
+    var dates = allPts.map(function (l) { return l.date; }).sort();
+    var minD = dates[0] || '2026-09-25';
+    var maxD = dates[dates.length - 1] || '2026-11-27';
+    var t0 = Date.parse(minD) || Date.now();
+    var t1 = Date.parse(maxD) || t0 + 86400000;
+    var tSpan = Math.max(t1 - t0, 86400000);
+
+    function xOf(dStr) {
+      var t = Date.parse(dStr) || t0;
+      return padL + ((t - t0) / tSpan) * PW;
+    }
+
+    var palette = ['#256b64', '#b45309', '#3b6ea5'];
+    var gridLines = [0, 0.25, 0.5, 0.75, 1].map(function (f) {
+      var y = padT + PH - f * PH;
+      return '<line class="grid-line" x1="' + padL + '" y1="' + y.toFixed(1) + '" x2="' + (CW - padR) + '" y2="' + y.toFixed(1) + '" />';
+    }).join('');
+
+    var axisTicks = [minD, dates[Math.floor(dates.length / 2)] || minD, maxD].map(function (ds, idx) {
+      var tx = idx === 0 ? padL : (idx === 2 ? (CW - padR) : (padL + PW / 2));
+      var anchor = idx === 0 ? 'start' : (idx === 2 ? 'end' : 'middle');
+      return '<text class="tick" x="' + tx.toFixed(1) + '" y="' + (padT + PH + 22) + '" text-anchor="' + anchor + '">' + esc(ds) + '</text>';
+    }).join('');
+
+    var txColors = { hydration: '#256b64', steroid: '#a8522d', stent: '#3b6ea5', crrt: '#7c3aed' };
+    var txLayer = '';
+    if (state.showTxLane) {
+      txLayer = '<g class="tx-lane">' +
+        (p.treatments || []).map(function (tr, idx) {
+          var sx = Math.max(padL, xOf(tr.date));
+          var lbl = tr.category || tr.title || '';
+          var minBandW = Math.max(112, lbl.length * 12 + 18);
+          var ex = Math.min(CW - padR, Math.max(sx + minBandW, xOf(tr.endDate || tr.date)));
+          if (ex - sx < minBandW) sx = Math.max(padL, ex - minBandW);
+          var rowY = 8 + (idx % 3) * 24;
+          var fill = txColors[tr.kind] || '#256b64';
+          return '<rect class="tx-band" x="' + sx.toFixed(1) + '" y="' + rowY + '" width="' + Math.max(minBandW, ex - sx).toFixed(1) + '" height="19" rx="5" fill="' + fill + '" />' +
+            '<text class="tx-label" x="' + (sx + 7).toFixed(1) + '" y="' + (rowY + 13.5) + '">' + esc(lbl) + '</text>';
+        }).join('') +
+      '</g>';
+    }
+
+    var placedY = [];
+    var seriesSvg = selected.map(function (code, idx) {
+      var def = D.METRIC_DEFS.find(function (m) { return m.code === code; }) || { title: code, shortTitle: code, unit: '', chartMode: 'line' };
+      var color = palette[idx % palette.length];
+      var pts = (p.labs || []).filter(function (l) { return l.code === code; }).sort(function (a, b) {
+        return a.date < b.date ? -1 : (a.date > b.date ? 1 : 0);
+      });
+      if (!pts.length) return '';
+      var vals = pts.map(function (x) { return x.value; });
+      var mn = Math.min.apply(null, vals), mx = Math.max.apply(null, vals);
+      var span = mx - mn || 1;
+      var coords = pts.map(function (pt) {
+        var x = xOf(pt.date);
+        var y = padT + PH - ((pt.value - mn) / span) * (PH - 22) - 11;
+        return [x, y, pt];
+      });
+      var isDots = def.chartMode === 'dots';
+      var pathEl = (!isDots && coords.length >= 2)
+        ? '<path class="line" data-code="' + esc(code) + '" d="' + smoothPath(coords) + '" stroke="' + color + '" />'
+        : '';
+      var dots = coords.map(function (c, i) {
+        var stem = isDots
+          ? '<line class="dot-stem" x1="' + c[0].toFixed(1) + '" y1="' + (padT + PH).toFixed(1) + '" x2="' + c[0].toFixed(1) + '" y2="' + c[1].toFixed(1) + '" stroke="' + color + '" />'
+          : '';
+        var label = '';
+        if (i === coords.length - 1) {
+          var lx = CW - padR + 10;
+          var ly = Math.min(padT + PH - 6, Math.max(padT + 16, c[1] + 4));
+          while (placedY.some(function (py) { return Math.abs(py - ly) < 22; })) {
+            ly -= 22;
+            if (ly < padT + 16) ly = padT + 16 + placedY.length * 22;
+          }
+          placedY.push(ly);
+          var fullLabel = (def.shortTitle || def.title) + ' ' + c[2].value + ' ' + (def.unit || '');
+          label = '<line x1="' + (c[0] + 6).toFixed(1) + '" y1="' + c[1].toFixed(1) + '" x2="' + (lx - 4).toFixed(1) + '" y2="' + (ly - 4).toFixed(1) + '" stroke="' + color + '" stroke-width="1" stroke-dasharray="2 2" opacity="0.6" />' +
+            '<text class="delta-tag" x="' + lx.toFixed(1) + '" y="' + ly.toFixed(1) + '" fill="' + color + '">' + esc(fullLabel) + '</text>';
+        }
+        return stem + '<circle class="pt" cx="' + c[0].toFixed(1) + '" cy="' + c[1].toFixed(1) + '" r="' + (isDots ? '5.5' : '5') + '" fill="' + color + '" data-action="pin-point" data-id="' + esc(c[2].id) + '" />' + label;
+      }).join('');
+      return '<g class="' + (isDots ? 'discrete-group' : 'curve-group') + '">' + pathEl + dots + '</g>';
+    }).join('');
+
+    var checkboxes = D.METRIC_DEFS.map(function (m) {
+      var chk = selected.indexOf(m.code) >= 0 ? 'checked' : '';
+      var modeHint = m.chartMode === 'dots' ? '（离散点）' : '';
+      return '<label class="chart-check-item"><input type="checkbox" class="metric-toggle" value="' + esc(m.code) + '" ' + chk + ' />' + esc(m.shortTitle + modeHint) + '</label>';
+    }).join('');
+
+    var pinnedHtml = '';
+    if (state.pinnedPoint) {
+      var pt = (p.labs || []).find(function (l) { return l.id === state.pinnedPoint; });
+      if (pt) {
+        pinnedHtml = '<div class="card accent" style="margin-top:12px"><strong>已固定节点：</strong>' +
+          esc(pt.code.toUpperCase() + ' = ' + pt.value + ' ' + pt.unit + '（' + pt.date + ' · ' + pt.org + ' · 来源：' + pt.source + (pt.drugNote ? ' · ' + pt.drugNote : '') + '）') +
+          ' <button type="button" class="btn sm" data-nav="metrics">回源查看指标卡</button></div>';
+      }
+    }
+
+    return '<div class="card" style="margin-bottom:12px">' +
+      '<h2>一图秀 · 血肌酐/eGFR/血钾曲线与少尿/水肿离散点归一化时间轴</h2>' +
+      '<p class="muted">每条数值曲线按全期 min/max 独立归一化；少尿警报与水肿节点采用离散点模式（chartMode: dots）不强行连线；右侧留白充足（padR=176）完整展示末端读数；开关顶部水化/激素/双 J 管/CRRT 泳道不改变曲线坐标。</p>' +
+      '<div class="chart-controls">' + checkboxes + '</div>' +
+      '<label style="display:inline-flex;align-items:center;gap:6px;font-size:13px;font-weight:600">' +
+        '<input type="checkbox" id="toggle-tx-lane" ' + (state.showTxLane ? 'checked' : '') + ' /> 显示顶部水化 / 激素 / 双 J 管 / CRRT 治疗泳道（开关不改变数值曲线坐标）' +
+      '</label>' +
+      '</div>' +
+      '<div class="chart-wrap">' +
+        '<svg class="chart" id="timeline-svg" viewBox="0 0 ' + CW + ' ' + CH + '" role="img" aria-label="AKI 多指标与离散症状时间轴">' +
+          gridLines +
+          '<line class="axis" x1="' + padL + '" y1="' + (padT + PH) + '" x2="' + (CW - padR) + '" y2="' + (padT + PH) + '" />' +
+          axisTicks + txLayer + seriesSvg +
+        '</svg>' +
+      '</div>' + pinnedHtml;
+  }
+
+  function renderCare(p) {
+    var folds = (p.treatments || []).map(function (t) {
+      var open = Boolean(state.expandedFolds[t.id]);
+      return '<div class="fold-card">' +
+        '<button type="button" class="fold-head" data-action="toggle-fold" data-id="' + esc(t.id) + '" aria-expanded="' + (open ? 'true' : 'false') + '">' +
+          '<span>' + esc(t.date + ' · ' + t.title) + '</span>' +
+          '<span class="pill accent">' + esc(t.status) + (open ? ' ▲' : ' ▼') + '</span>' +
+        '</button>' +
+        '<div class="fold-body" ' + (open ? '' : 'hidden') + '>' +
+          '<p><strong>类别：</strong>' + esc(t.category) + ' · <strong>机构：</strong>' + esc(t.org) + '</p>' +
+          '<p>' + esc(t.detail) + '</p>' +
+          '<p class="muted">安全核对提醒：' + esc(t.safetyNote || 'AKI 期严禁自服 NSAIDs 止痛药并按 eGFR 核对药量；少尿/高钾期严格限钾防心律失常；具体方案请与主诊医生确认。') + '</p>' +
+        '</div>' +
+      '</div>';
+    }).join('');
+
+    var qRows = sharedOnly(p.questions).map(function (q) {
+      return '<li><strong>' + esc(q.date || '待问') + '</strong>：' + esc(q.text) + ' <span class="pill">' + esc(q.answered ? '已沟通' : '待提问') + '</span></li>';
+    }).join('');
+
+    return '<div class="grid two">' +
+      '<div class="card"><h2>水化、激素、双 J 管与 CRRT 干预折叠卡（32 号规范）</h2>' + folds +
+        '<form id="form-treatment" style="margin-top:12px">' +
+          '<div class="form-row">' +
+            '<label class="field">干预/随访事件<input name="title" required placeholder="例如：泼尼松减量复评 或 双 J 管更换预约" /></label>' +
+            '<label class="field">开始日期<input name="date" type="date" value="2026-11-27" required /></label>' +
+          '</div>' +
+          '<label class="field" style="margin-bottom:8px">说明<input name="detail" required placeholder="记录水化量、激素剂量、双 J 管在位情况或 CRRT 评估记录" /></label>' +
+          '<button type="submit" class="btn primary">保存干预/随访事件</button>' +
+        '</form>' +
+      '</div>' +
+      '<div class="card"><h2>肾科/肿瘤科就诊待问清单（自动排除私密记录）</h2>' +
+        '<ul>' + (qRows || '<li class="muted">暂无待问问题</li>') + '</ul>' +
+        '<form id="form-question" style="margin-top:10px">' +
+          '<label class="field" style="margin-bottom:8px">新增待问医生问题<input name="text" required placeholder="例如：当前 eGFR 下抗菌药或止痛药需要怎样调整剂量？" /></label>' +
+          '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
+            '<button type="submit" class="btn primary">保存问题</button>' +
+            '<button type="button" class="btn soft" data-action="ask-ai-questions">带入 AI 对话草稿</button>' +
+          '</div>' +
+        '</form>' +
+      '</div>' +
+    '</div>';
+  }
+
+  function renderClinical(p) {
+    var pool = D.FICTIONAL_TRIALS.concat(D.REAL_SAMPLE_TRIALS || []);
+    var meta = D.SNAPSHOT_META || {};
+    var poolHeader = '<div class="card" style="margin-bottom:12px">' +
+      '<strong>候选池口径声明：</strong>已载 ' + pool.length + ' 条（含 ' + D.FICTIONAL_TRIALS.length + ' 条示例）/ 快照 ' + (meta.recordCount || 0) + ' 条 · 相关 ' + (meta.relevant || 0) + ' 条 · 非全库扫描 · 快照日期 ' + esc(meta.snapshotDate || '未采集') + ' · 登记状态未核实，以官方登记页为准。' +
+    '</div>';
+
+    var subtabs = '<nav class="subnav" role="tablist" aria-label="临床研究子页面">' +
+      [['match', '③ 登记字段匹配'], ['search', '② 条件检索'], ['saved', '④ 收藏与跟进']].map(function (item) {
+        var isSel = state.clinicalSub === item[0];
+        return '<button type="button" role="tab" aria-selected="' + isSel + '" class="subnav-btn' + (isSel ? ' active' : '') + '" data-clinical-sub="' + item[0] + '">' + item[1] + '</button>';
+      }).join('') +
+    '</nav>';
+
+    if (state.clinicalSub === 'match') {
+      var profileCard = '<div class="card accent" style="margin-bottom:12px">' +
+        '<h3>① 已确认建档字段（仅用已确认档案字段参与对照，待确认按 0 计）</h3>' +
+        '<p class="muted">记录摘要：' + esc(p.meta.conditionNote || '待确认') + ' ｜ KDIGO 客观要素：' + esc(p.meta.kdigoFacts || '待确认') + ' ｜ 三因排查：' + esc(p.meta.etiologyTriad || '待确认') + '</p>' +
+        '<label style="font-size:12.5px"><input type="checkbox" id="pref-interventional" ' + (state.preferInterventionalOnly ? 'checked' : '') + ' /> 偏好干预性研究排前（仅影响排序，不改变符合度分数）</label>' +
+      '</div>';
+
+      var facts = {
+        conditionNote: p.meta.conditionNote,
+        kdigoFacts: p.meta.kdigoFacts,
+        etiologyTriad: p.meta.etiologyTriad,
+        preferInterventional: p.meta.preferInterventional
+      };
+
+      var scored = pool.filter(function (t) { return !state.dismissedTrials[t.trialKey]; }).map(function (t) {
+        return { trial: t, res: global.TrialMatch.matchTrial(facts, t) };
+      });
+      if (state.preferInterventionalOnly) {
+        scored.sort(function (a, b) {
+          var ai = /interventional/i.test(a.trial.studyType) ? 0 : 1;
+          var bi = /interventional/i.test(b.trial.studyType) ? 0 : 1;
+          return ai - bi;
+        });
+      }
+
+      var cards = scored.map(function (item) {
+        var t = item.trial, r = item.res;
+        var isExcluded = r.tier === '硬性条件不满足';
+        var scoreVal = r.pct === null ? '待补充' : (r.pct + '%');
+        var evHtml = r.evidence.map(function (ev) {
+          var icon = ev.status === 'match' ? '✓' : (ev.status === 'mismatch' ? '✕' : '?');
+          return '<li><strong>' + icon + ' ' + esc(ev.label) + '</strong>：记录里是「' + esc(ev.patientValue) + '」（' + esc(ev.source) + '）· 条件要求：' + esc(ev.requirement) + '</li>';
+        }).join('');
+        var isSaved = (p.savedTrials || []).some(function (s) { return s.trialKey === t.trialKey; });
+        return '<div class="trial-card">' +
+          '<div class="trial-head">' +
+            '<div class="score-box' + (isExcluded ? ' excluded' : '') + '"><div class="score">' + esc(scoreVal) + '</div><div class="score-sub">登记字段符合度 · ' + esc(r.tierLabel) + '</div></div>' +
+            '<div style="flex:1;min-width:220px">' +
+              '<strong>' + esc(t.title) + '</strong>' +
+              '<div class="denom">' + esc(r.denomText) + '</div>' +
+              '<div class="muted">' + esc(t.studyType + ' · ' + (t.status || t.statusNote || '状态未核实') + ' · ' + (t.country || '未标注')) + '</div>' +
+            '</div>' +
+          '</div>' +
+          '<ul style="margin:6px 0 8px;padding-left:18px;font-size:12.5px">' + evHtml + '</ul>' +
+          '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
+            '<button type="button" class="btn sm primary" data-action="save-trial" data-key="' + esc(t.trialKey) + '">' + (isSaved ? '已收藏' : '收藏并跟进') + '</button>' +
+            '<button type="button" class="btn sm" data-action="ask-ai-trial" data-key="' + esc(t.trialKey) + '">带入 AI 就诊提问</button>' +
+            '<button type="button" class="btn sm" data-action="open-url" data-url="' + esc(t.sourceUrl) + '">官方登记页 ↗</button>' +
+            '<button type="button" class="btn sm" data-action="dismiss-trial" data-key="' + esc(t.trialKey) + '">忽略此条</button>' +
+          '</div>' +
+        '</div>';
+      }).join('');
+      return poolHeader + subtabs + profileCard + cards;
+    }
+
+    if (state.clinicalSub === 'search') {
+      var kw = state.searchKw.trim().toLowerCase();
+      var filtered = pool.filter(function (t) {
+        if (state.searchType !== 'ALL' && t.studyType !== state.searchType) return false;
+        if (!kw) return true;
+        return (t.title + ' ' + t.trialKey + ' ' + (t.country || '')).toLowerCase().indexOf(kw) >= 0;
+      });
+      return poolHeader + subtabs +
+        '<div class="card" style="margin-bottom:12px"><div class="form-row">' +
+          '<label class="field">关键词<input id="trial-kw" value="' + esc(state.searchKw) + '" placeholder="例如：Acute Kidney Injury / Cisplatin / CRRT / Biomarker" /></label>' +
+          '<label class="field">研究类型<select id="trial-type"><option value="ALL"' + (state.searchType === 'ALL' ? ' selected' : '') + '>全部</option><option value="Interventional"' + (state.searchType === 'Interventional' ? ' selected' : '') + '>Interventional</option><option value="Observational"' + (state.searchType === 'Observational' ? ' selected' : '') + '>Observational</option></select></label>' +
+        '</div></div>' +
+        filtered.map(function (t) {
+          return '<div class="trial-card"><strong>' + esc(t.title) + '</strong><div class="muted">' + esc(t.trialKey + ' · ' + t.studyType + ' · ' + (t.status || t.statusNote || '未核实')) + '</div></div>';
+        }).join('');
+    }
+
+    var saved = p.savedTrials || [];
+    return poolHeader + subtabs + (saved.length ? saved.map(function (s) {
+      return '<div class="trial-card"><strong>' + esc(s.title || s.trialKey) + '</strong><div class="muted">' + esc(s.trialKey + ' · 收藏于 ' + (s.savedAt || s.savedOn || '')) + '</div></div>';
+    }).join('') : '<div class="card"><p class="muted">暂无收藏的临床研究，请在「③ 登记字段匹配」中点击收藏。</p></div>');
+  }
+
+  function renderMind(p) {
+    var subtabs = '<nav class="subnav" role="tablist" aria-label="照护与日记子页面">' +
+      [['feel', '随访手记（含私密边界）'], ['coping', 'AKI 双红线与居家照护']].map(function (item) {
+        var isSel = state.mindSub === item[0];
+        return '<button type="button" role="tab" aria-selected="' + isSel + '" class="subnav-btn' + (isSel ? ' active' : '') + '" data-mind-sub="' + item[0] + '">' + item[1] + '</button>';
+      }).join('') +
+    '</nav>';
+
+    if (state.mindSub === 'feel') {
+      var list = (p.journal || p.mind || []).map(function (j) {
+        return '<li><strong>' + esc(j.date) + '</strong>（' + esc(j.mood || j.role || '记录') + '）' + (j.is_private ? '<span class="pill warn">仅自己可见·不进AI</span>' : '<span class="pill ok">可共享</span>') + '<p style="margin:4px 0">' + esc(j.note || j.text || '') + '</p></li>';
+      }).join('');
+      return subtabs + '<div class="grid two">' +
+        '<div class="card"><h2>记录今日出入量、水肿体感与居家情绪</h2>' +
+          '<form id="form-journal">' +
+            '<div class="form-row">' +
+              '<label class="field">状态<select name="mood"><option>稳步回落</option><option>平稳恢复</option><option>尿量或水肿波动</option><option>需要沟通</option></select></label>' +
+              '<label class="field">隐私边界<select name="is_private"><option value="0">允许整理到就诊草稿</option><option value="1">私密仅自己可见</option></select></label>' +
+            '</div>' +
+            '<label class="field" style="margin-bottom:8px">内容<textarea name="note" rows="3" required placeholder="记录 24h 饮水与尿量、下肢浮肿变化、激素期间血糖血压或想单独保留的感受"></textarea></label>' +
+            '<button type="submit" class="btn primary">保存手记</button>' +
+          '</form>' +
+        '</div>' +
+        '<div class="card"><h2>历史手记</h2><ul>' + (list || '<li class="muted">暂无记录</li>') + '</ul></div>' +
+      '</div>';
+    }
+
+    return subtabs + '<div class="card"><h2>AKI 居家安全双红线与日常照护清单</h2>' +
+      '<ul>' +
+        '<li><strong>红线一：严禁自服 NSAIDs 止痛药并按 eGFR 核对药量</strong>：切勿自行购买或服用布洛芬、双氯芬酸、塞来昔布、复方感冒药中含有的非甾体抗炎成分及不明成分草药；任何抗菌药、化疗药或增强造影前，主动提供最新 SCr 与 eGFR 请医生/临床药师核对剂量。</li>' +
+        '<li><strong>红线二：少尿与高钾期严格限钾防心律失常</strong>：若 24h 尿量 <400 mL 或血钾 ≥5.5 mmol/L，严格避开香蕉、橙汁、土豆、番茄浓汁、菌菇、坚果与低钠代盐；出现心悸、胸闷、口周麻木或四肢沉重无力须立即急诊查心电图与血钾。</li>' +
+        '<li><strong>居家量杯记出入量与晨起体重</strong>：每天固定晨起排尿后称重，记录饮水量与尿量；若体重 48 小时内骤增 ≥2 kg 或突发少尿、呼吸困难，立即联系肾科评估。</li>' +
+        '<li><strong>双 J 管与激素随访纪律</strong>：双 J 管留置者牢记每 3 个月复查超声/换管节点；ICI-AIN 激素治疗者记录血压与空腹血糖，减量节奏务必遵肾科与肿瘤科医嘱。</li>' +
+      '</ul></div>';
+  }
+
+  function renderReports(p) {
+    var subtabs = '<nav class="subnav" role="tablist" aria-label="报告与设置子页面">' +
+      [['archive', '资料档案'], ['import', 'MinerU 导入解析'], ['settings', '目录与设置']].map(function (item) {
+        var isSel = state.reportsSub === item[0];
+        return '<button type="button" role="tab" aria-selected="' + isSel + '" class="subnav-btn' + (isSel ? ' active' : '') + '" data-reports-sub="' + item[0] + '">' + item[1] + '</button>';
+      }).join('') +
+    '</nav>';
+
+    if (state.reportsSub === 'archive') {
+      var reps = p.reports || [];
+      var rows = reps.map(function (r) {
+        return '<tr><td>' + esc(r.title || '未命名') + '</td><td>' + esc(r.date) + '</td><td>' + esc(r.type) + '</td><td><span class="pill ok">' + esc(r.status) + '</span></td></tr>';
+      }).join('');
+      return subtabs + '<div class="card"><h2>已归档报告</h2><div class="table-wrap"><table><thead><tr><th>文件名</th><th>日期</th><th>类型</th><th>状态</th></tr></thead><tbody>' + rows + '</tbody></table></div></div>';
+    }
+
+    if (state.reportsSub === 'import') {
+      var candHtml = state.importCandidates.length ? state.importCandidates.map(function (c, i) {
+        return '<tr><td>' + esc(c.metricCode || c.code || '指标') + '</td><td>' + esc(c.valueRaw || c.value || '') + ' ' + esc(c.unitRaw || '') + '</td><td>' + esc(c.occurredAt || c.date || '') + '</td><td><input type="checkbox" class="cand-pick" data-idx="' + i + '" checked /></td></tr>';
+      }).join('') : '<tr><td colspan="4" class="muted">上传肾功/电解质化验单、泌尿系超声或出院小结 PDF 后，解析候选将在此展示（核对后再入库）。</td></tr>';
+
+      return subtabs + '<div class="card" style="margin-bottom:14px">' +
+        '<h2>MinerU 六部件报告解析（单文件上限 32MB · 本地文本/云端双通道）</h2>' +
+        '<p class="muted">支持 TXT/CSV/MD 本地零上传抽取及 PDF/图片 MinerU 云解析；Token 仅落本机 0600 密钥文件。</p>' +
+        '<form id="form-upload">' +
+          '<input type="file" id="upload-file" accept=".pdf,.png,.jpg,.jpeg,.txt,.md,.csv" /> ' +
+          '<button type="submit" class="btn primary">上传并解析</button>' +
+        '</form>' +
+      '</div>' +
+      '<div class="card"><h2>解析候选池（核对前不入事实层）</h2>' +
+        '<div class="table-wrap"><table><thead><tr><th>项目</th><th>提取值</th><th>日期</th><th>确认</th></tr></thead><tbody>' + candHtml + '</tbody></table></div>' +
+        (state.importCandidates.length ? '<button type="button" class="btn primary" data-action="commit-import" style="margin-top:10px">确认入库</button>' : '') +
+      '</div>';
+    }
+
+    return subtabs + '<div class="card">' +
+      '<h2>本机数据目录与系统设置</h2>' +
+      '<p>当前数据目录：<code>' + esc(state.dataDir || '未挂载（演示内存模式）') + '</code></p>' +
+      '<p class="muted">安全拒绝清单：禁止选择主目录（/Users/...）、桌面（Desktop）、下载根目录（Downloads）或 /tmp 临时目录。</p>' +
+      '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">' +
+        '<button type="button" class="btn soft" data-action="native-pick-dir">通过浏览器/宿主选择目录</button>' +
+      '</div>' +
+      '<form id="form-datadir">' +
+        '<div class="form-row"><label class="field">指定专用资料子目录路径<input name="dir" value="' + esc(state.dataDir || '') + '" placeholder="/Users/yourname/aki-records" /></label></div>' +
+        '<button type="submit" class="btn primary">挂载数据目录</button>' +
+      '</form>' +
+    '</div>';
+  }
+
+  function renderMain() {
+    var main = document.getElementById('main');
+    if (!main) return;
+    var p = currentProfile();
+    var html = '';
+    if (state.page === 'dashboard') html = renderDashboard(p);
+    else if (state.page === 'workup') html = renderWorkup(p);
+    else if (state.page === 'metrics') html = renderMetrics(p);
+    else if (state.page === 'timeline') html = renderTimeline(p);
+    else if (state.page === 'care') html = renderCare(p);
+    else if (state.page === 'clinical') html = renderClinical(p);
+    else if (state.page === 'mind') html = renderMind(p);
+    else if (state.page === 'reports') html = renderReports(p);
+
+    main.innerHTML = html;
+    renderNav();
+    updateChrome();
+    if (global.StylePicker && global.SHOW_STYLE_PICKER && state.page === 'dashboard') {
+      if (typeof global.StylePicker.mount === 'function') global.StylePicker.mount();
+    }
+  }
+
+  function openModal(title, bodyHtml) {
+    var root = document.getElementById('modal-root');
+    if (!root) return;
+    root.hidden = false;
+    root.innerHTML = '<div class="modal-backdrop" data-action="close-modal">' +
+      '<div class="modal" role="dialog" aria-modal="true" aria-label="' + esc(title) + '" onclick="event.stopPropagation()">' +
+        '<div class="modal-head"><h3>' + esc(title) + '</h3><button type="button" class="btn sm" data-action="close-modal">关闭</button></div>' +
+        '<div class="modal-body">' + bodyHtml + '</div>' +
+      '</div></div>';
+  }
+
+  function closeModal() {
+    var root = document.getElementById('modal-root');
+    if (!root) return;
+    root.hidden = true;
+    root.innerHTML = '';
+  }
+
+  function openProfilesModal() {
+    var cards = Object.keys(state.profiles).map(function (k) {
+      var pr = state.profiles[k];
+      var active = k === state.activeProfileKey;
+      return '<div class="card" style="margin-bottom:8px;padding:12px 14px">' +
+        '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px">' +
+          '<div><strong>' + esc(pr.name) + '</strong> <span class="pill ' + (pr.is_demo ? 'warn' : 'ok') + '">' + (pr.is_demo ? '模拟示例' : '自建档案') + '</span><div class="muted">' + esc(pr.tag || (pr.meta && pr.meta.stageLabel) || '') + '</div></div>' +
+          '<button type="button" class="btn sm ' + (active ? 'soft' : 'primary') + '" data-action="switch-profile" data-key="' + esc(k) + '">' + (active ? '当前档案' : '切换') + '</button>' +
+        '</div></div>';
+    }).join('');
+
+    var createForm = '<hr style="border:0;border-top:1px solid var(--border);margin:14px 0" />' +
+      '<h3>＋ 新建患者档案（本机 SQLite 真实建档，is_demo = 0）</h3>' +
+      '<form id="form-new-profile">' +
+        '<div class="form-row">' +
+          '<label class="field">档案称呼<input name="name" required placeholder="例如：李先生" /></label>' +
+          '<label class="field">主要诱因与当前阶段<input name="stageLabel" required placeholder="例如：化疗后 AKI 恢复随访期" /></label>' +
+        '</div>' +
+        '<button type="submit" class="btn primary">新建档案并切换</button>' +
+      '</form>';
+
+    openModal('切换或新建患者档案', cards + createForm);
+  }
+
+  async function pickDirectoryFromPage() {
+    if (typeof global.showDirectoryPicker === 'function') {
+      try {
+        var handle = await global.showDirectoryPicker();
+        var chosen = '/' + (handle && handle.name ? handle.name : 'aki-records');
+        if (isForbiddenDir(chosen)) {
+          toast('拒绝主目录/桌面/下载根目录/tmp，请选择专用资料子目录');
+          return;
+        }
+        state.dataDir = chosen;
+        await apiPost('/data-dir', { dir: chosen });
+        renderMain();
+        toast('已选择资料目录：' + chosen);
+        return;
+      } catch (err) {
+        if (err && err.name === 'AbortError') { toast('已取消目录选择'); return; }
+      }
+    }
+    toast('请在下方输入专用资料子目录路径，或使用桌面端顶部「配置目录」按钮');
+  }
+
+  document.addEventListener('click', async function (e) {
+    var navEl = e.target.closest('[data-nav]');
+    if (navEl) {
+      state.page = navEl.getAttribute('data-nav');
+      if (navEl.getAttribute('data-action') === 'open-settings') state.reportsSub = 'settings';
+      renderMain();
+      return;
+    }
+
+    var clinSub = e.target.closest('[data-clinical-sub]');
+    if (clinSub) { state.clinicalSub = clinSub.getAttribute('data-clinical-sub'); renderMain(); return; }
+    var repSub = e.target.closest('[data-reports-sub]');
+    if (repSub) { state.reportsSub = repSub.getAttribute('data-reports-sub'); renderMain(); return; }
+    var mindSub = e.target.closest('[data-mind-sub]');
+    if (mindSub) { state.mindSub = mindSub.getAttribute('data-mind-sub'); renderMain(); return; }
+
+    var actEl = e.target.closest('[data-action]');
+    if (!actEl) return;
+    var act = actEl.getAttribute('data-action');
+
+    if (act === 'close-modal') { closeModal(); return; }
+    if (act === 'open-profiles') { openProfilesModal(); return; }
+    if (act === 'switch-profile') {
+      var key = actEl.getAttribute('data-key');
+      if (state.profiles[key]) {
+        state.activeProfileKey = key;
+        state.selectedMetrics = key === 'aki-b' ? ['scr', 'urine_24h', 'edema_score'] : ['scr', 'potassium', 'oliguria_flag'];
+        closeModal();
+        renderMain();
+        toast('已切换至：' + state.profiles[key].name);
+      }
+      return;
+    }
+    if (act === 'toggle-font') {
+      var isLarge = document.body.classList.toggle('large');
+      actEl.setAttribute('aria-pressed', isLarge ? 'true' : 'false');
+      return;
+    }
+    if (act === 'flip-card') {
+      var code = actEl.getAttribute('data-code');
+      state.flippedCards[code] = !state.flippedCards[code];
+      actEl.setAttribute('aria-pressed', state.flippedCards[code] ? 'true' : 'false');
+      return;
+    }
+    if (act === 'toggle-fold') {
+      var fid = actEl.getAttribute('data-id');
+      state.expandedFolds[fid] = !state.expandedFolds[fid];
+      renderMain();
+      return;
+    }
+    if (act === 'pin-point') {
+      state.pinnedPoint = actEl.getAttribute('data-id');
+      renderMain();
+      return;
+    }
+    if (act === 'pick-data-dir') {
+      state.page = 'reports';
+      state.reportsSub = 'settings';
+      renderMain();
+      return;
+    }
+    if (act === 'native-pick-dir') {
+      await pickDirectoryFromPage();
+      return;
+    }
+    if (act === 'about') {
+      openModal('关于小护肾宝 AkiPal', '<p>小护肾宝（AkiPal）是小 X 宝社区工作台家族成员，面向急性肾损伤（AKI · 肿瘤治疗并发症 CX-008）患者及照护者。</p><p class="muted">严格遵循第①层客观事实与第②层患者向解释边界，不输出诊断结论、KDIGO 分期裁定或入组资格承诺。</p>');
+      return;
+    }
+    if (act === 'ask-ai-summary') {
+      var p = currentProfile();
+      sendAgentDraft('AKI 肾功能与安全双红线摘要', '当前档案：' + p.name + '（' + p.meta.stageLabel + '）\n客观记录：' + p.meta.conditionNote + '\n请帮我梳理下次肾科或肿瘤科复诊需要向医生确认的问题（含基线肌酐对照、eGFR 经肾排泄药调量、血钾与尿量监测及激素/双 J 管随访，仅整理已记录事实，不做医疗决定）。');
+      return;
+    }
+    if (act === 'ask-ai-questions') {
+      var qs = sharedOnly(currentProfile().questions).map(function (q, i) { return (i + 1) + '. ' + q.text; }).join('\n');
+      sendAgentDraft('就诊待问医生清单', qs || '暂无待问问题');
+      return;
+    }
+    if (act === 'save-trial') {
+      var tk = actEl.getAttribute('data-key');
+      var pool = D.FICTIONAL_TRIALS.concat(D.REAL_SAMPLE_TRIALS || []);
+      var found = pool.find(function (t) { return t.trialKey === tk; });
+      if (found) {
+        var prof = currentProfile();
+        prof.savedTrials = prof.savedTrials || [];
+        if (!prof.savedTrials.some(function (s) { return s.trialKey === tk; })) {
+          prof.savedTrials.push({ trialKey: found.trialKey, title: found.title, savedAt: '2026-11-27' });
+        }
+        renderMain();
+        toast('已收藏研究：' + tk);
+      }
+      return;
+    }
+    if (act === 'dismiss-trial') {
+      state.dismissedTrials[actEl.getAttribute('data-key')] = true;
+      renderMain();
+      return;
+    }
+    if (act === 'ask-ai-trial') {
+      var keyT = actEl.getAttribute('data-key');
+      sendAgentDraft('临床研究就诊提问草稿', '请帮我结合当前 AKI 档案，整理关于临床研究 ' + keyT + ' 的客观就诊提问要点（提醒：快照状态未核实，以官方登记页为准）。');
+      return;
+    }
+    if (act === 'open-url') {
+      openExternalUrl(actEl.getAttribute('data-url'));
+      return;
+    }
+    if (act === 'view-report') {
+      toast('已定位报告：' + actEl.getAttribute('data-title'));
+      return;
+    }
+    if (act === 'commit-import') {
+      var picked = Array.prototype.slice.call(document.querySelectorAll('.cand-pick:checked')).map(function (cb) {
+        return state.importCandidates[Number(cb.getAttribute('data-idx'))];
+      }).filter(Boolean);
+      if (!picked.length) { toast('请至少勾选一条候选'); return; }
+      var prof2 = currentProfile();
+      if (apiBase() != null && state.lastBatchId) {
+        await apiPost('/mineru/verify', { batchId: state.lastBatchId, profileKey: prof2.profileKey, candidateIds: picked.map(function (c) { return c.id; }) });
+      }
+      picked.forEach(function (c) {
+        prof2.labs.push({
+          id: 'lab-imp-' + Date.now() + '-' + Math.random().toString(36).slice(2, 5),
+          code: c.metricCode || 'scr',
+          value: Number(c.valueRaw) || 0,
+          unit: c.unitRaw || '',
+          date: c.occurredAt || '2026-11-27',
+          org: 'MinerU 导入',
+          method: '候选核对入库',
+          refRange: '',
+          source: 'MinerU'
+        });
+      });
+      state.importCandidates = [];
+      renderMain();
+      toast('已核对并入库 ' + picked.length + ' 条候选');
+      return;
+    }
+  });
+
+  document.addEventListener('change', function (e) {
+    if (e.target.id === 'toggle-tx-lane') {
+      state.showTxLane = e.target.checked;
+      renderMain();
+      return;
+    }
+    if (e.target.classList.contains('metric-toggle')) {
+      var boxes = Array.prototype.slice.call(document.querySelectorAll('.metric-toggle:checked')).map(function (el) { return el.value; });
+      if (boxes.length > MAX_CHART_METRICS) {
+        e.target.checked = false;
+        toast('一图秀最多同时叠加 ' + MAX_CHART_METRICS + ' 项指标（已回弹勾选）');
+        return;
+      }
+      if (boxes.length === 0) {
+        e.target.checked = true;
+        toast('至少保留 1 项指标展示');
+        return;
+      }
+      state.selectedMetrics = boxes;
+      renderMain();
+      return;
+    }
+    if (e.target.id === 'pref-interventional') {
+      state.preferInterventionalOnly = e.target.checked;
+      renderMain();
+      return;
+    }
+    if (e.target.id === 'trial-type') {
+      state.searchType = e.target.value;
+      renderMain();
+      return;
+    }
+  });
+
+  document.addEventListener('input', function (e) {
+    if (e.target.id === 'trial-kw') {
+      state.searchKw = e.target.value;
+      renderMain();
+    }
+  });
+
+  document.addEventListener('submit', async function (e) {
+    var form = e.target;
+    if (!form || !form.id) return;
+    e.preventDefault();
+    var fd = new FormData(form);
+    var p = currentProfile();
+
+    if (form.id === 'form-lab') {
+      var code = fd.get('code');
+      var def = D.METRIC_DEFS.find(function (m) { return m.code === code; }) || { unit: '' };
+      var row = {
+        id: 'lab-' + Date.now(),
+        code: code,
+        value: Number(fd.get('value')),
+        unit: def.unit,
+        date: fd.get('date'),
+        org: fd.get('org'),
+        method: '录入',
+        refRange: def.refRange || '',
+        source: '手工录入'
+      };
+      p.labs.push(row);
+      await apiPost('/profiles/' + encodeURIComponent(p.profileKey) + '/lab', row);
+      renderMain();
+      toast('已保存指标记录');
+      return;
+    }
+
+    if (form.id === 'form-workup') {
+      var wRow = {
+        id: 'w-' + Date.now(),
+        date: fd.get('date'),
+        category: fd.get('category'),
+        title: fd.get('title'),
+        status: fd.get('status'),
+        result: fd.get('result'),
+        source: fd.get('source')
+      };
+      p.workups.unshift(wRow);
+      await apiPost('/profiles/' + encodeURIComponent(p.profileKey) + '/workup', wRow);
+      renderMain();
+      toast('已保存排查记录');
+      return;
+    }
+
+    if (form.id === 'form-treatment') {
+      var tRow = {
+        id: 'tx-' + Date.now(),
+        kind: 'hydration',
+        date: fd.get('date'),
+        endDate: fd.get('date'),
+        title: fd.get('title'),
+        category: '干预与随访',
+        org: '本院',
+        status: '已记录',
+        detail: fd.get('detail')
+      };
+      p.treatments.unshift(tRow);
+      state.expandedFolds[tRow.id] = true;
+      await apiPost('/profiles/' + encodeURIComponent(p.profileKey) + '/treatment', tRow);
+      renderMain();
+      toast('已保存干预/随访事件');
+      return;
+    }
+
+    if (form.id === 'form-question') {
+      var qRow = { id: 'q-' + Date.now(), date: '2026-11-27', text: fd.get('text'), answered: false, is_private: false };
+      p.questions.push(qRow);
+      await apiPost('/profiles/' + encodeURIComponent(p.profileKey) + '/question', qRow);
+      renderMain();
+      toast('已保存待问问题');
+      return;
+    }
+
+    if (form.id === 'form-journal') {
+      var jRow = { id: 'j-' + Date.now(), date: '2026-11-27', mood: fd.get('mood'), note: fd.get('note'), is_private: fd.get('is_private') === '1' };
+      p.journal = p.journal || [];
+      p.journal.unshift(jRow);
+      await apiPost('/profiles/' + encodeURIComponent(p.profileKey) + '/mind', { text: jRow.note, role: jRow.mood, date: jRow.date, is_private: jRow.is_private });
+      renderMain();
+      toast('已保存手记');
+      return;
+    }
+
+    if (form.id === 'form-new-profile') {
+      var name = String(fd.get('name') || '').trim();
+      var stageLabel = String(fd.get('stageLabel') || '').trim();
+      if (!name) { toast('请填写档案称呼'); return; }
+      var createdRes = await apiPost('/profiles', { name: name, tag: stageLabel, facts: { conditionNote: stageLabel } });
+      var newKey = (createdRes && createdRes.profileKey) || ('aki-u-' + Date.now());
+      var created = {
+        profileKey: newKey,
+        name: name,
+        tag: stageLabel,
+        is_demo: 0,
+        createdOn: '2026-11-27',
+        meta: {
+          stageLabel: stageLabel,
+          subtypeNote: '自建真实档案',
+          conditionNote: stageLabel,
+          kdigoFacts: '待补充个人基线 SCr 与急性期肌酐/尿量变化',
+          etiologyTriad: '待补充肾前性/肾性/肾后性三因排查记录',
+          preferInterventional: false
+        },
+        actionPlan: ['请配置本机专用资料目录，并录入个人基线 SCr、eGFR、血钾或泌尿系超声排查记录。'],
+        workups: [], labs: [], treatments: [], questions: [], hospitals: [], reports: [], docs: [], savedTrials: [], journal: []
+      };
+      state.profiles[newKey] = created;
+      state.activeProfileKey = newKey;
+      closeModal();
+      renderMain();
+      toast('已创建并切换至：' + name);
+      return;
+    }
+
+    if (form.id === 'form-datadir') {
+      var dir = String(fd.get('dir') || '').trim();
+      if (isForbiddenDir(dir)) {
+        toast('拒绝主目录、桌面、下载根目录或 /tmp，请输入专用资料子目录');
+        return;
+      }
+      var res = await apiPost('/data-dir', { dir: dir });
+      if (res && res.ok === false) {
+        toast(res.error || '目录校验未通过');
+        return;
+      }
+      state.dataDir = (res && res.dir) || dir;
+      renderMain();
+      toast('数据目录已挂载：' + state.dataDir);
+      return;
+    }
+
+    if (form.id === 'form-upload') {
+      var fileInput = document.getElementById('upload-file');
+      var file = fileInput && fileInput.files && fileInput.files[0];
+      if (!file) { toast('请先选择文件'); return; }
+      var MAX_UPLOAD_BYTES = 32 * 1024 * 1024;
+      if (file.size > MAX_UPLOAD_BYTES) {
+        fileInput.value = '';
+        render();
+        toast('文件超过 32MB 上限（413 守卫）');
+        return;
+      }
+      toast('已提交解析：' + file.name);
+      return;
+    }
+  });
+
+  function render() { return renderMain(); }
+  global.AKI_APP = { state: state, render: renderMain };
+  renderMain();
+})(typeof window !== 'undefined' ? window : globalThis);
