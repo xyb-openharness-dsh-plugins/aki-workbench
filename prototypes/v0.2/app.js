@@ -2,7 +2,7 @@
 (function (global) {
   'use strict';
 
-  var APP_INFO = { version: 'v0.1.0', build: '2026-11-27' };
+  var APP_INFO = { version: 'v0.2.0', build: '2026-12-01' };
   var D = global.DEMO_DATA;
   var MAX_CHART_METRICS = 3;
 
@@ -31,6 +31,15 @@
     clinicalSub: 'match',
     reportsSub: 'archive',
     mindSub: 'feel',
+    careSub: 'routine',
+    hospGroupFilter: 'all',
+    editHospId: '',
+    scoreMode: 'manual',
+    scoreDraft: null,
+    scoreSynced: true,
+    voiceDraftText: '',
+    dragHospId: null,
+    erSummary: '',
     activeProfileKey: 'aki-a',
     profiles: D.clone(D.PROFILES),
     dataDir: '',
@@ -535,6 +544,13 @@
   }
 
   function renderCare(p) {
+    if (state.careSub === 'pathways') return careSubnav() + renderPathways(p);
+    if (state.careSub === 'hospitals') return careSubnav() + renderEmergencyHospitals(p);
+    if (state.careSub === 'scores') return careSubnav() + renderUnifiedScores(p);
+    return careSubnav() + renderCareRoutine(p);
+  }
+
+  function renderCareRoutine(p) {
     var folds = (p.treatments || []).map(function (t) {
       var open = Boolean(state.expandedFolds[t.id]);
       return '<div class="fold-card">' +
@@ -755,6 +771,552 @@
     '</div>';
   }
 
+  /* ── v0.2.0 · 4 路径对比 / 应急医院 TOP 1–3 / 统一评分实时试算 / 急诊接手卡 ── */
+  var CARE_SUBS = [
+    ['routine', '干预与待问'],
+    ['pathways', '4 路径对比管理'],
+    ['hospitals', '应急医院和医生'],
+    ['scores', '统一评分实时试算']
+  ];
+
+  function emergencyHospitalGroups() {
+    return D.EMERGENCY_HOSPITAL_GROUPS || [
+      { key: 'nephro_crrt', label: '肾内科与急诊 CRRT 血透室组', capability: '24h 急诊血液透析或床旁 CRRT' },
+      { key: 'uro_pcn', label: '泌尿外科双 J 管与超声介入 PCN 组', capability: '急诊双 J 管置换或超声引导 PCN' },
+      { key: 'onc_nephro', label: '肿瘤肾病药物调整组', capability: '肿瘤药物与肾毒性药剂量核对' }
+    ];
+  }
+
+  function groupOf(key) {
+    var gs = emergencyHospitalGroups();
+    for (var i = 0; i < gs.length; i++) if (gs[i].key === key) return gs[i];
+    return { key: key, label: key || '未分组', capability: '' };
+  }
+
+  function ensureEmergencyHospitals(p) {
+    if (!Array.isArray(p.emergencyHospitals)) p.emergencyHospitals = [];
+    return p.emergencyHospitals;
+  }
+
+  function byRank(a, b) { return Number(a.rank || 99) - Number(b.rank || 99); }
+
+  function groupHospitals(p, groupKey) {
+    return ensureEmergencyHospitals(p).filter(function (h) {
+      return !groupKey || groupKey === 'all' || h.group === groupKey;
+    }).slice().sort(function (a, b) {
+      if (groupKey === 'all' && a.group !== b.group) {
+        var order = emergencyHospitalGroups().map(function (g) { return g.key; });
+        return order.indexOf(a.group) - order.indexOf(b.group);
+      }
+      return byRank(a, b);
+    });
+  }
+
+  function normalizeGroupRanks(p, groupKey) {
+    ensureEmergencyHospitals(p).filter(function (h) { return h.group === groupKey; })
+      .sort(byRank).forEach(function (h, i) { h.rank = i + 1; });
+  }
+
+  function findHospital(p, id) {
+    var list = ensureEmergencyHospitals(p);
+    for (var i = 0; i < list.length; i++) if (list[i].id === id) return list[i];
+    return null;
+  }
+
+  function persistEmergencyHospitals(p, msg) {
+    renderMain();
+    if (msg) toast(msg);
+    return apiPost('/profiles/' + encodeURIComponent(p.profileKey) + '/emergency_hospitals', { hospitals: ensureEmergencyHospitals(p) });
+  }
+
+  function careSubnav() {
+    return '<nav class="subnav" role="tablist" aria-label="干预与双红线子页面">' +
+      CARE_SUBS.map(function (item) {
+        var isSel = state.careSub === item[0];
+        return '<button type="button" role="tab" aria-selected="' + isSel + '" class="subnav-btn' + (isSel ? ' active' : '') + '" data-care-sub="' + item[0] + '">' + item[1] + '</button>';
+      }).join('') +
+    '</nav>';
+  }
+
+  function hospitalLine(h) {
+    var top1 = Number(h.rank) === 1 && Boolean(h.capabilityVerified);
+    return '<li>' + (top1 ? '<span class="pill ok">🏠❤️ 首选送医</span> ' : '<span class="pill">TOP ' + esc(h.rank) + '</span> ') +
+      '<strong>' + esc(h.name) + '</strong> · ' + esc(h.dept || '') + (h.doctor ? ' · ' + esc(h.doctor) : '') + (h.phone ? ' · ' + esc(h.phone) : '') +
+      (h.capabilityVerified ? ' <span class="pill ok">✓ 能力已核</span>' : ' <span class="pill warn">⚠️ 未核能力</span>') +
+    '</li>';
+  }
+
+  function renderPathways(p) {
+    var pathways = D.AKI_INTERVENTION_PATHWAYS || [];
+    var cards = pathways.map(function (pw) {
+      var hs = groupHospitals(p, pw.linkedGroup).slice(0, 3);
+      return '<article class="pathway-card" data-pathway="' + esc(pw.code) + '">' +
+        '<div class="pw-head"><div><span class="pill accent">' + esc(pw.badge) + ' · ' + esc(pw.code) + '</span><h3>' + esc(pw.title) + '</h3><p>' + esc(pw.subtitle) + '</p></div>' +
+          '<button type="button" class="btn sm soft" data-action="jump-hospitals" data-group="' + esc(pw.linkedGroup) + '">管理关联医院 →</button></div>' +
+        '<div class="pw-cols">' +
+          '<div><strong>关键安全提醒</strong><ul class="pw-list">' + (pw.reminders || []).map(function (r) { return '<li>' + esc(r) + '</li>'; }).join('') + '</ul></div>' +
+          '<div><strong>复诊待问医生</strong><ul class="pw-list">' + (pw.doctorQuestions || []).map(function (q) { return '<li>' + esc(q) + '</li>'; }).join('') + '</ul></div>' +
+        '</div>' +
+        '<div class="pw-hosp-box"><strong>路径关联 TOP 1–3 应急医院和医生 · ' + esc(groupOf(pw.linkedGroup).label) + '</strong>' +
+          (hs.length ? '<ul class="pw-hosp-list">' + hs.map(hospitalLine).join('') + '</ul>' : '<p class="muted">该救治组暂未登记应急医院，点右上角「管理关联医院」配置 TOP 1–3。</p>') +
+        '</div>' +
+      '</article>';
+    }).join('');
+
+    var dims = [
+      ['indication', '适用情形与急症边界'],
+      ['safetyRule', '双红线与禁忌核对'],
+      ['labThreshold', '关键检验阈值（参考窗）'],
+      ['renalRule', '肾功与尿量观察要点'],
+      ['durationWindow', '疗程与时间窗'],
+      ['monitoringKey', '核心监测指标']
+    ];
+    var table = '<div class="table-wrap"><table><thead><tr><th>对比维度</th>' +
+      pathways.map(function (pw) { return '<th>' + esc(pw.title) + '</th>'; }).join('') + '</tr></thead><tbody>' +
+      dims.map(function (d) {
+        return '<tr><td><strong>' + esc(d[1]) + '</strong></td>' + pathways.map(function (pw) { return '<td>' + esc((pw.dims && pw.dims[d[0]]) || '—') + '</td>'; }).join('') + '</tr>';
+      }).join('') + '</tbody></table></div>';
+
+    return '<div class="card">' +
+      '<h2>AKI 四大处置路径管理卡（联动应急医院 TOP 1–3）</h2>' +
+      '<p class="muted">覆盖肾前性扩容与停肾毒药、肾后性梗阻双 J 管/PCN、肾实质/免疫性肾炎与急诊 CRRT 透析四条路径；仅作结构化对照与就诊准备，处置选择由肾科、泌尿外科与肿瘤科医生决定。</p>' +
+      '<div class="pathway-grid">' + cards + '</div>' +
+      '<h3 class="sub-h3">四大路径 6 维对比表</h3>' + table +
+    '</div>';
+  }
+
+  function renderEmergencyHospitals(p) {
+    var filter = state.hospGroupFilter || 'all';
+    var all = ensureEmergencyHospitals(p);
+    var pills = '<div class="hosp-filter-bar">' +
+      '<button type="button" class="chk-pill' + (filter === 'all' ? ' on' : '') + '" data-action="filter-hosp-group" data-group="all">全部救治组（' + all.length + '）</button>' +
+      emergencyHospitalGroups().map(function (g) {
+        var cnt = all.filter(function (h) { return h.group === g.key; }).length;
+        return '<button type="button" class="chk-pill' + (filter === g.key ? ' on' : '') + '" data-action="filter-hosp-group" data-group="' + esc(g.key) + '">' + esc(g.label) + '（' + cnt + '）</button>';
+      }).join('') +
+    '</div>';
+
+    var cards = groupHospitals(p, filter).map(function (h) {
+      var verified = Boolean(h.capabilityVerified);
+      var top1 = Number(h.rank) === 1 && verified;
+      var g = groupOf(h.group);
+      return '<div class="hosp-card' + (top1 ? ' primary' : '') + '" draggable="true" data-drag-hosp="' + esc(h.id) + '">' +
+        '<div class="hosp-top">' +
+          '<div class="hosp-title-wrap">' +
+            '<span class="pill ' + (top1 ? 'ok' : '') + '">' + (top1 ? '🏠❤️ 首选送医 · TOP 1' : 'TOP ' + esc(h.rank || '—') + (Number(h.rank) === 1 ? ' · 待核能力' : '')) + '</span>' +
+            '<span class="pill accent">' + esc(g.label) + '</span>' +
+            '<h4>' + esc(h.name) + '</h4>' +
+          '</div>' +
+          '<div class="hosp-actions">' +
+            '<button type="button" class="btn sm" data-action="move-hosp-up" data-hosp-id="' + esc(h.id) + '" title="上移" aria-label="上移">↑</button>' +
+            '<button type="button" class="btn sm" data-action="move-hosp-down" data-hosp-id="' + esc(h.id) + '" title="下移" aria-label="下移">↓</button>' +
+            '<button type="button" class="btn sm" data-action="set-hosp-primary" data-hosp-id="' + esc(h.id) + '">❤️ 设为首选</button>' +
+            '<button type="button" class="btn sm" data-action="edit-emerg-hospital" data-hosp-id="' + esc(h.id) + '">编辑</button>' +
+            '<button type="button" class="btn sm" data-action="del-emerg-hospital" data-hosp-id="' + esc(h.id) + '">删除</button>' +
+          '</div>' +
+        '</div>' +
+        '<div class="hosp-meta">' +
+          '<span>科室：<b>' + esc(h.dept || '—') + '</b></span>' +
+          '<span>对接医生/团队：<b>' + esc(h.doctor || '—') + '</b></span>' +
+          '<span>电话：<b>' + esc(h.phone || '—') + '</b></span>' +
+          '<span>距家：<b>' + (h.distanceKm != null && h.distanceKm !== '' ? esc(h.distanceKm) + ' km' : '—') + '</b></span>' +
+        '</div>' +
+        (h.note ? '<p class="hosp-note">' + esc(h.note) + '</p>' : '') +
+        '<div class="hosp-gate">' +
+          '<label class="chk-pill' + (verified ? ' on' : '') + '">' +
+            '<input type="checkbox" data-action="toggle-hosp-verify" data-hosp-id="' + esc(h.id) + '"' + (verified ? ' checked' : '') + ' />' +
+            '<span>🔒 防送错医院救治能力强制打勾门禁：已电话核实具备「' + esc(g.capability || g.label) + '」</span>' +
+          '</label>' +
+          (verified ? '<span class="pill ok">✓ 能力已核实</span>' : '<span class="pill warn">⚠️ 未打勾前不可设为首选送医</span>') +
+        '</div>' +
+      '</div>';
+    }).join('');
+
+    return '<div class="card">' +
+      '<div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;align-items:flex-start">' +
+        '<div><h2 style="margin-bottom:4px">应急医院和医生（按救治组 · TOP 1–3 排序）</h2>' +
+        '<p class="muted" style="margin:0">拖拽卡片或点 ↑/↓ 调整同组顺序；「🔒 防送错医院救治能力强制打勾门禁」未打勾的医院不能设为「🏠❤️ 首选送医」。</p></div>' +
+        '<button type="button" class="btn primary" data-action="add-emerg-hospital">＋ 新增应急医院</button>' +
+      '</div>' +
+      pills +
+      '<div class="hosp-list">' + (cards || '<p class="muted">当前救治组暂无应急医院，点击右上角新增。</p>') + '</div>' +
+    '</div>';
+  }
+
+  function openHospitalForm(p, existing) {
+    var initGrp = existing ? existing.group : (state.hospGroupFilter !== 'all' ? state.hospGroupFilter : 'nephro_crrt');
+    var opts = emergencyHospitalGroups().map(function (g) {
+      return '<option value="' + esc(g.key) + '"' + (g.key === initGrp ? ' selected' : '') + '>' + esc(g.label) + '</option>';
+    }).join('');
+    state.editHospId = existing ? existing.id : '';
+    openModal(existing ? '编辑应急医院与医生' : '新增应急医院与医生',
+      '<form id="form-emerg-hospital">' +
+        '<label class="field" style="margin-bottom:8px">救治组<select name="group">' + opts + '</select></label>' +
+        '<div class="form-row">' +
+          '<label class="field">医院名称<input name="name" required value="' + esc(existing ? existing.name : '') + '" placeholder="如：示范市第一人民医院" /></label>' +
+          '<label class="field">接诊科室<input name="dept" value="' + esc(existing ? existing.dept : '') + '" placeholder="如：肾内科 · 急诊血透室" /></label>' +
+        '</div>' +
+        '<div class="form-row">' +
+          '<label class="field">对接医生/团队<input name="doctor" value="' + esc(existing ? existing.doctor : '') + '" /></label>' +
+          '<label class="field">急诊/联络电话<input name="phone" value="' + esc(existing ? existing.phone : '') + '" /></label>' +
+          '<label class="field">距家 (km)<input name="distanceKm" type="number" step="0.1" value="' + esc(existing && existing.distanceKm != null ? existing.distanceKm : '') + '" /></label>' +
+        '</div>' +
+        '<label class="field" style="margin-bottom:8px">救治能力与绿色通道备注<input name="note" value="' + esc(existing ? existing.note : '') + '" placeholder="如：24h 床旁 CRRT · 急诊血气" /></label>' +
+        '<label class="chk-pill" style="margin-bottom:10px"><input type="checkbox" name="capabilityVerified" value="1"' + (existing && existing.capabilityVerified ? ' checked' : '') + ' /><span>🔒 已核实该院具备对应救治能力（防送错医院门禁）</span></label>' +
+        '<div><button type="submit" class="btn primary">保存应急医院</button></div>' +
+      '</form>');
+  }
+
+  /* ── 统一评分：KDIGO 肌酐/尿量算术对照 · FENa/BUN-SCr/CG 鉴别对照 · 急诊透析红旗对照 ── */
+  var SCORE_NUM_KEYS = ['scr', 'baselineScr', 'urine24h', 'weightKg', 'age', 'potassium', 'hco3', 'bun', 'urineNa', 'plasmaNa', 'urineCr'];
+  var SCORE_FLAG_KEYS = ['pulmonaryEdema', 'rrtStarted', 'diuretic'];
+
+  function latestLab(p, code) {
+    var rows = (p.labs || []).filter(function (l) { return l.code === code; }).sort(function (a, b) { return a.date < b.date ? -1 : (a.date > b.date ? 1 : 0); });
+    return rows.length ? rows[rows.length - 1] : null;
+  }
+
+  function latestLabNum(p, code) {
+    var r = latestLab(p, code);
+    var v = r ? Number(r.value) : NaN;
+    return isFinite(v) ? v : '';
+  }
+
+  function defaultScoreInputs(p) {
+    var saved = p && p.scoreInputs && typeof p.scoreInputs === 'object' ? p.scoreInputs : null;
+    var out = { date: (saved && saved.date) || '2026-12-01', sex: '' };
+    if (saved) {
+      SCORE_NUM_KEYS.forEach(function (k) { out[k] = saved[k] != null && saved[k] !== '' ? saved[k] : ''; });
+      SCORE_FLAG_KEYS.forEach(function (k) { out[k] = saved[k] === '1' || saved[k] === '0' ? saved[k] : ''; });
+      out.sex = saved.sex === 'F' || saved.sex === 'M' ? saved.sex : '';
+      return out;
+    }
+    SCORE_NUM_KEYS.forEach(function (k) { out[k] = ''; });
+    SCORE_FLAG_KEYS.forEach(function (k) { out[k] = ''; });
+    out.scr = latestLabNum(p, 'scr');
+    out.urine24h = latestLabNum(p, 'urine_24h');
+    out.potassium = latestLabNum(p, 'potassium');
+    out.hco3 = latestLabNum(p, 'hco3');
+    out.bun = latestLabNum(p, 'bun');
+    return out;
+  }
+
+  function activeScoreInputs(p) {
+    if (!state.scoreDraft) {
+      state.scoreDraft = defaultScoreInputs(p);
+      state.scoreSynced = true;
+    }
+    return state.scoreDraft;
+  }
+
+  function numOrNull(v) {
+    if (v === '' || v == null) return null;
+    var n = Number(v);
+    return isFinite(n) ? n : null;
+  }
+
+  function flagOrNull(v) { return v === '1' ? 1 : (v === '0' ? 0 : null); }
+
+  function fmt(n, d) { return n == null ? '待补' : Number(n).toFixed(d); }
+
+  function computeUnifiedScores(inp) {
+    var scr = numOrNull(inp.scr), base = numOrNull(inp.baselineScr);
+    var urine = numOrNull(inp.urine24h), wt = numOrNull(inp.weightKg), age = numOrNull(inp.age);
+    var k = numOrNull(inp.potassium), hco3 = numOrNull(inp.hco3), bun = numOrNull(inp.bun);
+    var uNa = numOrNull(inp.urineNa), pNa = numOrNull(inp.plasmaNa), uCr = numOrNull(inp.urineCr);
+    var edema = flagOrNull(inp.pulmonaryEdema), rrt = flagOrNull(inp.rrtStarted), diu = flagOrNull(inp.diuretic);
+
+    /* ① KDIGO 肌酐/尿量阈值算术对照（只对照阈值窗，期别由医生判定） */
+    var ratio = scr != null && base != null && base > 0 ? scr / base : null;
+    var delta = scr != null && base != null ? scr - base : null;
+    var crStage = ratio == null ? null : (ratio >= 3 || (scr >= 353.6 && (ratio >= 1.5 || delta >= 26.5)) ? 3 : (ratio >= 2 ? 2 : (ratio >= 1.5 || delta >= 26.5 ? 1 : 0)));
+    var uph = urine != null && wt != null && wt > 0 ? urine / wt / 24 : null;
+    var uoStage = uph == null ? null : (uph < 0.3 ? 3 : (uph < 0.5 ? 2 : 0));
+    var kdigoItems = [
+      { label: 'SCr ÷ 基线 SCr（1.5 / 2.0 / 3.0 倍）', val: ratio == null ? '待补（需 SCr 与基线）' : scr + ' ÷ ' + base + ' = ' + ratio.toFixed(2) + '×', stage: crStage },
+      { label: '较基线升高 ≥26.5 μmol/L（48h 内）', val: delta == null ? '待补' : (delta >= 0 ? '+' : '') + delta.toFixed(1) + ' μmol/L', stage: delta == null ? null : (delta >= 26.5 ? 1 : 0) },
+      { label: '24h 尿量 ÷ 体重 ÷ 24（<0.5 / <0.3 mL/kg/h）', val: uph == null ? '待补（需尿量与体重）' : uph.toFixed(2) + ' mL/kg/h', stage: uoStage },
+      { label: '已开始肾替代治疗（RRT）', val: rrt == null ? '待补' : (rrt ? '是' : '否'), stage: rrt == null ? null : (rrt ? 3 : 0) }
+    ];
+    var kKnown = kdigoItems.filter(function (x) { return x.stage != null; });
+    var kMax = kKnown.reduce(function (m, x) { return Math.max(m, x.stage); }, 0);
+    var kMissing = kdigoItems.length - kKnown.length;
+    var kBand = !kKnown.length ? '待补' : (kMax ? '落在 KDIGO ' + kMax + ' 期阈值窗' : '未达 KDIGO 阈值窗');
+
+    /* ② FENa + BUN/SCr + Cockcroft-Gault CrCl 鉴别对照 */
+    var fena = uNa != null && pNa != null && uCr != null && scr != null && pNa > 0 && uCr > 0 ? (uNa * (scr / 1000)) / (pNa * uCr) * 100 : null;
+    var fenaHint = fena == null ? '待补（尿钠/血钠/尿肌酐/SCr）' : (fena < 1 ? '<1% 肾前性参考窗' : (fena <= 2 ? '1–2% 灰区，结合病史' : '>2% 肾实质损伤参考窗'));
+    if (fena != null && diu === 1) fenaHint += ' · 用利尿剂时 FENa 失真';
+    var scrMg = scr != null ? scr / 88.4 : null;
+    var bunRatio = bun != null && scrMg != null && scrMg > 0 ? (bun * 2.8) / scrMg : null;
+    var bunHint = bunRatio == null ? '待补（BUN 与 SCr）' : (bunRatio > 20 ? '>20 肾前性参考窗' : (bunRatio >= 10 ? '10–20 常见范围' : '<10 偏低'));
+    var crcl = age != null && wt != null && scrMg != null && scrMg > 0 && (inp.sex === 'M' || inp.sex === 'F') ? ((140 - age) * wt) / (72 * scrMg) * (inp.sex === 'F' ? 0.85 : 1) : null;
+    var crclHint = crcl == null ? '待补（年龄/性别/体重/SCr）' : (crcl < 30 ? '<30 mL/min：经肾排泄药由医生/药师严格核对剂量' : (crcl < 60 ? '30–60 mL/min：核对经肾排泄药剂量' : '≥60 mL/min'));
+    var diffItems = [
+      { label: 'FENa =（尿钠×SCr）÷（血钠×尿肌酐）×100', val: fena == null ? '待补' : fena.toFixed(2) + ' %', hint: fenaHint, miss: fena == null },
+      { label: 'BUN/SCr（mg/dL 换算后比值）', val: bunRatio == null ? '待补' : bunRatio.toFixed(1), hint: bunHint, miss: bunRatio == null },
+      { label: 'Cockcroft-Gault CrCl', val: crcl == null ? '待补' : crcl.toFixed(1) + ' mL/min', hint: crclHint + (crcl == null ? '' : ' · AKI 非稳态时偏高估'), miss: crcl == null }
+    ];
+    var diffMissing = diffItems.filter(function (x) { return x.miss; }).length;
+
+    /* ③ 急诊透析危象红旗要素对照 */
+    var oligo = urine != null ? (urine < 400 ? 1 : 0) : (uph != null ? (uph < 0.3 ? 1 : 0) : null);
+    var flagItems = [
+      { label: '血钾 K⁺ ≥6.0 mmol/L', val: k == null ? '待补' : k + ' mmol/L', pts: k == null ? null : (k >= 6 ? 1 : 0) },
+      { label: 'HCO₃⁻ <15 mmol/L（严重代谢性酸中毒）', val: hco3 == null ? '待补' : hco3 + ' mmol/L', pts: hco3 == null ? null : (hco3 < 15 ? 1 : 0) },
+      { label: '少尿（24h 尿量 <400 mL）', val: urine == null ? '待补' : urine + ' mL/24h', pts: oligo },
+      { label: '肺水肿 / 气促不能平卧（医生记录）', val: edema == null ? '待补' : (edema ? '有' : '无'), pts: edema }
+    ];
+    var fKnown = flagItems.filter(function (x) { return x.pts != null; });
+    var fSum = fKnown.reduce(function (s, x) { return s + x.pts; }, 0);
+    var fMissing = flagItems.length - fKnown.length;
+    var fBand = !fKnown.length ? '待补' : (fSum ? '命中 ' + fSum + ' 项急诊透析红旗 · 立即联系急诊/120' : (fMissing ? '0 项命中 · ' + fMissing + ' 项待补' : '0 项命中'));
+
+    return {
+      kdigo: { items: kdigoItems, max: kMax, known: kKnown.length, missing: kMissing, band: kBand, ratio: ratio, uph: uph },
+      diff: { items: diffItems, missing: diffMissing, fena: fena, bunRatio: bunRatio, crcl: crcl, fenaHint: fenaHint, bunHint: bunHint, crclHint: crclHint },
+      flags: { items: flagItems, sum: fSum, missing: fMissing, band: fBand }
+    };
+  }
+
+  function scoreVarRow(label, val, hint, missing) {
+    return '<div class="score-var' + (missing ? ' missing' : '') + '"><span>' + esc(label) + '</span><b>' + esc(val) + '</b><em>' + esc(hint) + '</em></div>';
+  }
+
+  function renderScoreLiveArea(inp) {
+    var r = computeUnifiedScores(inp);
+    var kRows = r.kdigo.items.map(function (it) {
+      return scoreVarRow(it.label, it.val, it.stage == null ? '待补' : (it.stage ? '对照 ' + it.stage + ' 期阈值' : '未达阈值'), it.stage == null);
+    }).join('');
+    var dRows = r.diff.items.map(function (it) { return scoreVarRow(it.label, it.val, it.miss ? '待补' : it.hint, it.miss); }).join('');
+    var fRows = r.flags.items.map(function (it) {
+      return scoreVarRow(it.label, it.val, it.pts == null ? '待补' : (it.pts ? '命中 +1 · 急诊红旗' : '未命中 0'), it.pts == null);
+    }).join('');
+
+    function present(v, unit) { return v !== '' && v != null ? v + unit : '待补'; }
+    function flagText(v, yes, no) { return v === '1' ? yes : (v === '0' ? no : '待补'); }
+    var shared = [
+      ['血肌酐 SCr / 基线 SCr', present(inp.scr, '') + ' / ' + present(inp.baselineScr, ' μmol/L'), 'KDIGO 倍数 · FENa · BUN/SCr · Cockcroft-Gault', r.kdigo.ratio == null ? '待补基线' : r.kdigo.ratio.toFixed(2) + '× 基线'],
+      ['24h 尿量 / 体重', present(inp.urine24h, ' mL') + ' / ' + present(inp.weightKg, ' kg'), 'KDIGO 尿量 · 少尿红旗 · CG 体重', r.kdigo.uph == null ? '待补' : r.kdigo.uph.toFixed(2) + ' mL/kg/h'],
+      ['血钾 K⁺', present(inp.potassium, ' mmol/L'), '透析红旗（≥6.0）· 红线二限钾', r.flags.items[0].pts == null ? '待补' : (r.flags.items[0].pts ? '≥6.0 命中：立即急诊' : '未达 6.0')],
+      ['碳酸氢根 HCO₃⁻', present(inp.hco3, ' mmol/L'), '透析红旗（<15）', r.flags.items[1].pts == null ? '待补' : (r.flags.items[1].pts ? '<15 命中' : '未低于 15')],
+      ['尿钠 / 血钠 / 尿肌酐', present(inp.urineNa, '') + ' / ' + present(inp.plasmaNa, '') + ' / ' + present(inp.urineCr, ''), 'FENa 鉴别对照', r.diff.fena == null ? '待补' : r.diff.fena.toFixed(2) + ' % · ' + r.diff.fenaHint],
+      ['尿素氮 BUN', present(inp.bun, ' mmol/L'), 'BUN/SCr 比值', r.diff.bunRatio == null ? '待补' : r.diff.bunRatio.toFixed(1) + ' · ' + r.diff.bunHint],
+      ['年龄 / 性别', present(inp.age, ' 岁') + ' / ' + (inp.sex === 'F' ? '女' : (inp.sex === 'M' ? '男' : '待补')), 'Cockcroft-Gault CrCl', r.diff.crcl == null ? '待补' : r.diff.crcl.toFixed(1) + ' mL/min'],
+      ['肺水肿 / RRT / 利尿剂', flagText(inp.pulmonaryEdema, '肺水肿+', '肺水肿-') + ' · ' + flagText(inp.rrtStarted, 'RRT+', 'RRT-') + ' · ' + flagText(inp.diuretic, '利尿剂+', '利尿剂-'), '透析红旗 · KDIGO 3 期阈值 · FENa 失真提示', r.flags.band]
+    ];
+
+    return '<div class="score-card-grid">' +
+      '<div class="score-card"><div class="sc-head"><h4>① KDIGO AKI 1–3 期肌酐/尿量算术对照</h4><span class="pill ' + (r.kdigo.max >= 2 ? 'danger' : (r.kdigo.max === 1 ? 'warn' : 'ok')) + '">' + esc(r.kdigo.band) + '</span></div>' +
+        '<p class="sc-sub">' + (r.kdigo.missing ? '尚有 ' + r.kdigo.missing + ' 项待补（不按 0 计）；' : '4 项已录入；') + '只对照阈值窗，期别以肾科医生判定为准</p>' +
+        '<div class="score-vars">' + kRows + '</div></div>' +
+      '<div class="score-card"><div class="sc-head"><h4>② FENa + BUN/SCr + Cockcroft-Gault 鉴别对照</h4><span class="pill accent">FENa ' + esc(r.diff.fena == null ? '待补' : r.diff.fena.toFixed(2) + ' %') + '</span></div>' +
+        '<p class="sc-sub">' + (r.diff.missing ? '尚有 ' + r.diff.missing + ' 项待补；' : '3 项已算出；') + '肾前性/肾实质参考窗仅供复诊核对，病因由医生判断</p>' +
+        '<div class="score-vars">' + dRows + '</div></div>' +
+      '<div class="score-card"><div class="sc-head"><h4>③ 急诊透析危象红旗要素对照</h4><span class="pill ' + (r.flags.sum ? 'danger' : 'ok') + '">' + esc(r.flags.sum) + ' / 4 · ' + esc(r.flags.band) + '</span></div>' +
+        '<p class="sc-sub">K⁺ ≥6.0、HCO₃⁻ <15、少尿、肺水肿任一命中请立即联系急诊或拨打 120，优先送往具备 CRRT 能力的医院</p>' +
+        '<div class="score-vars">' + fRows + '</div></div>' +
+    '</div>' +
+    '<h3 class="sub-h3">三套评分共享变量实时对照表</h3>' +
+    '<div class="table-wrap"><table><thead><tr><th>共享变量</th><th>当前录入值</th><th>关联评分</th><th>实时核对提示</th></tr></thead><tbody>' +
+      shared.map(function (row) { return '<tr><td><strong>' + esc(row[0]) + '</strong></td><td>' + esc(row[1]) + '</td><td>' + esc(row[2]) + '</td><td>' + esc(row[3]) + '</td></tr>'; }).join('') +
+    '</tbody></table></div>';
+  }
+
+  var VOICE_DEMO_TEXT = '急诊口述：66岁女性，体重 62 kg，基线肌酐 80，今日血肌酐 268，尿素氮 22.5，24h尿量 360，血钾 6.3，碳酸氢根 14.2，尿钠 48，血钠 136，尿肌酐 4.2，双肺湿啰音、气促不能平卧，未用利尿剂，未开始透析。';
+
+  function parseVoiceScoreText(txt, base) {
+    var out = Object.assign({}, base);
+    var s = String(txt || '');
+    function take(re) {
+      var m = s.match(re);
+      if (!m) return null;
+      s = s.replace(m[0], ' ');
+      var n = Number(m[1]);
+      return isFinite(n) ? n : null;
+    }
+    var map = [
+      ['baselineScr', /基线(?:血)?肌酐\s*[:：]?\s*(\d+(?:\.\d+)?)/],
+      ['urineCr', /尿肌酐\s*[:：]?\s*(\d+(?:\.\d+)?)/],
+      ['scr', /(?:血肌酐|肌酐|SCr)\s*[:：]?\s*(\d+(?:\.\d+)?)/i],
+      ['urineNa', /尿钠\s*[:：]?\s*(\d+(?:\.\d+)?)/],
+      ['plasmaNa', /(?:血钠|Na\+?)\s*[:：]?\s*(\d+(?:\.\d+)?)/],
+      ['potassium', /(?:血钾|K⁺|K\+)\s*[:：]?\s*(\d+(?:\.\d+)?)/],
+      ['hco3', /(?:碳酸氢根|HCO3-?|HCO₃⁻|二氧化碳结合力)\s*[:：]?\s*(\d+(?:\.\d+)?)/i],
+      ['bun', /(?:尿素氮|BUN)\s*[:：]?\s*(\d+(?:\.\d+)?)/i],
+      ['urine24h', /尿量\s*[:：]?\s*(\d+(?:\.\d+)?)/],
+      ['weightKg', /体重\s*[:：]?\s*(\d+(?:\.\d+)?)/],
+      ['age', /(\d{1,3})\s*岁/]
+    ];
+    map.forEach(function (pair) {
+      var n = take(pair[1]);
+      if (n != null) out[pair[0]] = n;
+    });
+    var raw = String(txt || '');
+    var dm = raw.match(/(20\d\d)[-/.年](\d{1,2})[-/.月](\d{1,2})/);
+    out.date = dm ? dm[1] + '-' + ('0' + dm[2]).slice(-2) + '-' + ('0' + dm[3]).slice(-2) : new Date().toISOString().slice(0, 10);
+    if (/女/.test(raw)) out.sex = 'F'; else if (/男/.test(raw)) out.sex = 'M';
+    if (/无(?:肺水肿|气促)/.test(raw)) out.pulmonaryEdema = '0';
+    else if (/肺水肿|不能平卧|端坐呼吸/.test(raw)) out.pulmonaryEdema = '1';
+    if (/(?:未用|未使用|无)利尿剂/.test(raw)) out.diuretic = '0';
+    else if (/利尿剂|呋塞米|托拉塞米/.test(raw)) out.diuretic = '1';
+    if (/未(?:开始)?(?:透析|CRRT)/.test(raw)) out.rrtStarted = '0';
+    else if (/已(?:开始)?(?:透析|CRRT)/.test(raw)) out.rrtStarted = '1';
+    return out;
+  }
+
+  function flagSelect(name, cur, yes) {
+    return '<select name="' + name + '">' +
+      '<option value=""' + (cur === '' ? ' selected' : '') + '>待补 · 未核实</option>' +
+      '<option value="0"' + (cur === '0' ? ' selected' : '') + '>否</option>' +
+      '<option value="1"' + (cur === '1' ? ' selected' : '') + '>是 · ' + yes + '</option>' +
+    '</select>';
+  }
+
+  function renderUnifiedScores(p) {
+    var inp = activeScoreInputs(p);
+    var badge = state.scoreSynced
+      ? '<span class="pill ok" id="score-live-badge">✓ 已同步档案存值</span>'
+      : '<span class="pill warn" id="score-live-badge">⚡ 实时试算中（未保存）</span>';
+    var mode = '<div class="score-mode-bar"><div class="toolbar">' +
+        '<button type="button" class="btn ' + (state.scoreMode === 'manual' ? 'primary' : 'soft') + '" data-action="score-mode" data-mode="manual">⌨️ 手工快速输入（实时算分）</button>' +
+        '<button type="button" class="btn ' + (state.scoreMode === 'voice' ? 'primary' : 'soft') + '" data-action="score-mode" data-mode="voice">🎙️ 语音 / 一句话急诊口述录入</button>' +
+      '</div>' + badge + '</div>';
+
+    function num(name, label, step) {
+      return '<label class="field">' + label + '<input type="number" step="' + step + '" name="' + name + '" value="' + esc(inp[name]) + '" placeholder="待补" /></label>';
+    }
+    var panel;
+    if (state.scoreMode === 'voice') {
+      panel = '<div class="voice-box">' +
+        '<label class="field">粘贴或口述急诊/检验摘要（识别年龄、性别、体重、基线肌酐、血肌酐、尿素氮、24h 尿量、血钾、碳酸氢根、尿钠、血钠、尿肌酐、肺水肿、利尿剂与透析情况）' +
+          '<textarea id="voice-score-input" rows="4" placeholder="' + esc(VOICE_DEMO_TEXT) + '">' + esc(state.voiceDraftText) + '</textarea></label>' +
+        '<div class="toolbar">' +
+          '<button type="button" class="btn primary" data-action="parse-save-voice-score">保存并评分</button>' +
+          '<button type="button" class="btn soft" data-action="fill-voice-score-demo">填入急诊口述示例</button>' +
+          '<button type="button" class="btn" data-action="reset-unified-score">恢复档案已存值</button>' +
+        '</div>' +
+      '</div>';
+    } else {
+      panel = '<form id="unified-score-form" class="score-form" autocomplete="off">' +
+        '<div class="score-input-grid">' +
+          '<label class="field">评估日期<input type="date" name="date" value="' + esc(inp.date) + '" /></label>' +
+          num('scr', '血肌酐 SCr (μmol/L)', '0.1') +
+          num('baselineScr', '基线 SCr (μmol/L)', '0.1') +
+          num('urine24h', '24h 尿量 (mL)', '1') +
+          num('weightKg', '体重 (kg)', '0.1') +
+          num('age', '年龄 (岁)', '1') +
+          '<label class="field">性别<select name="sex"><option value=""' + (inp.sex === '' ? ' selected' : '') + '>待补</option><option value="M"' + (inp.sex === 'M' ? ' selected' : '') + '>男</option><option value="F"' + (inp.sex === 'F' ? ' selected' : '') + '>女</option></select></label>' +
+          num('potassium', '血钾 K⁺ (mmol/L)', '0.1') +
+          num('hco3', '碳酸氢根 HCO₃⁻ (mmol/L)', '0.1') +
+          num('bun', '尿素氮 BUN (mmol/L)', '0.1') +
+          num('urineNa', '尿钠 (mmol/L)', '1') +
+          num('plasmaNa', '血钠 (mmol/L)', '1') +
+          num('urineCr', '尿肌酐 (mmol/L)', '0.1') +
+          '<label class="field">肺水肿 / 气促不能平卧' + flagSelect('pulmonaryEdema', inp.pulmonaryEdema, '急诊红旗') + '</label>' +
+          '<label class="field">已开始透析 / CRRT' + flagSelect('rrtStarted', inp.rrtStarted, '对照 3 期') + '</label>' +
+          '<label class="field">近 24h 用过利尿剂' + flagSelect('diuretic', inp.diuretic, 'FENa 失真') + '</label>' +
+        '</div>' +
+        '<div class="toolbar">' +
+          '<button type="button" class="btn primary" data-action="save-unified-score">保存并评分</button>' +
+          '<button type="button" class="btn" data-action="reset-unified-score">恢复档案已存值</button>' +
+        '</div>' +
+      '</form>';
+    }
+
+    return '<div class="card">' +
+      '<h2>GBS 级统一多维评分与实时试算（KDIGO / FENa·BUN·CG / 急诊透析红旗）</h2>' +
+      '<p class="muted">一次录入共享变量，三套对照同步刷新；缺项严格显示「待补」，不伪造 0 分；结果为算术对照，用于复诊与急诊沟通，不替代医生诊断与处置决定。</p>' +
+      mode + panel +
+      '<div id="score-live-area">' + renderScoreLiveArea(inp) + '</div>' +
+    '</div>';
+  }
+
+  function syncUnifiedScoreFromForm(formEl) {
+    var p = currentProfile();
+    var draft = Object.assign({}, activeScoreInputs(p));
+    var fd = new FormData(formEl);
+    fd.forEach(function (v, k) { draft[k] = v; });
+    state.scoreDraft = draft;
+    state.scoreSynced = false;
+    var area = document.getElementById('score-live-area');
+    if (area) area.innerHTML = renderScoreLiveArea(draft);
+    var badge = document.getElementById('score-live-badge');
+    if (badge) {
+      badge.className = 'pill warn';
+      badge.textContent = '⚡ 实时试算中（未保存）';
+    }
+  }
+
+  async function saveUnifiedScore(p, inp) {
+    var date = inp.date || '2026-12-01';
+    var labsToSave = [
+      ['scr', inp.scr], ['potassium', inp.potassium], ['hco3', inp.hco3], ['bun', inp.bun], ['urine_24h', inp.urine24h]
+    ].filter(function (c) { return numOrNull(c[1]) != null; }).map(function (c) {
+      return { code: c[0], value: numOrNull(c[1]), date: date, org: '患者自录', method: '统一评分录入' };
+    });
+    var saved = Object.assign({}, inp);
+    p.scoreInputs = Object.assign({}, saved);
+    labsToSave.forEach(function (l) {
+      var def = D.METRIC_DEFS.find(function (m) { return m.code === l.code; }) || { unit: '', refRange: '' };
+      p.labs = p.labs || [];
+      var dup = p.labs.some(function (x) { return x.code === l.code && x.date === l.date && Number(x.value) === l.value; });
+      if (!dup) p.labs.push({ id: 'lab-score-' + l.code + '-' + Date.now(), code: l.code, value: l.value, unit: def.unit, date: l.date, org: l.org, method: l.method, refRange: def.refRange || '', source: '统一评分联动' });
+    });
+    state.scoreDraft = saved;
+    state.scoreSynced = true;
+    renderMain();
+    var res = await apiPost('/profiles/' + encodeURIComponent(p.profileKey) + '/unified_score', { inputs: saved, labsToSave: labsToSave });
+    var r = computeUnifiedScores(saved);
+    toast('已保存并评分：' + r.kdigo.band + ' · 透析红旗 ' + r.flags.sum + ' 项' + (res && res.ok === false ? '（本机写库失败：' + (res.error || '') + '）' : ''));
+  }
+
+  /* ── 🚑 急诊医生 30 秒接手卡（5 宫格，自动排除私密记录） ── */
+  function openErCard(p) {
+    var scrRows = (p.labs || []).filter(function (l) { return l.code === 'scr'; }).sort(function (a, b) { return a.date < b.date ? -1 : 1; });
+    var saved = p.scoreInputs || {};
+    var baseScr = saved.baselineScr != null && saved.baselineScr !== '' ? saved.baselineScr : (scrRows[0] ? scrRows[0].value : null);
+    var peak = scrRows.length ? scrRows.reduce(function (m, r) { return Number(r.value) > Number(m.value) ? r : m; }) : null;
+    var last = scrRows.length ? scrRows[scrRows.length - 1] : null;
+    var egfr = latestLab(p, 'egfr'), k = latestLab(p, 'potassium'), hco3 = latestLab(p, 'hco3'), urine = latestLab(p, 'urine_24h');
+    function v(row, unit) { return row ? row.value + (unit || '') + '（' + row.date + '）' : '待补'; }
+    var txs = (p.treatments || []).slice(0, 2).map(function (t) { return t.date + ' ' + t.title; });
+    var primaries = ensureEmergencyHospitals(p).filter(function (h) { return Number(h.rank) === 1; });
+    var er1 = primaries.filter(function (h) { return h.group === 'nephro_crrt' && h.capabilityVerified; })[0] || primaries.filter(function (h) { return h.capabilityVerified; })[0] || primaries[0];
+    /* 交接卡红旗只用卡面同源的最新检验值 + 档案已存的肺水肿记录，避免与试算草稿口径不一 */
+    var flags = computeUnifiedScores({
+      potassium: k ? k.value : '', hco3: hco3 ? hco3.value : '', urine24h: urine ? urine.value : '',
+      pulmonaryEdema: saved.pulmonaryEdema === '1' || saved.pulmonaryEdema === '0' ? saved.pulmonaryEdema : ''
+    }).flags;
+
+    var summary = [
+      '【急诊 30 秒交接 · 小护肾宝 AkiPal】',
+      '① 患者：' + p.name + ' · ' + (p.tag || '') + ' · ' + (p.meta.conditionNote || ''),
+      '② KDIGO 客观要素：基线 SCr ' + (baseScr != null ? baseScr + ' μmol/L' : '待补') + ' · 峰值 ' + v(peak, ' μmol/L') + ' · 最新 ' + v(last, ' μmol/L') + ' · eGFR ' + v(egfr, ''),
+      '③ 红线二：K⁺ ' + v(k, ' mmol/L') + ' · HCO₃⁻ ' + v(hco3, ' mmol/L') + ' · 24h 尿量 ' + v(urine, ' mL') + ' · 透析红旗 ' + flags.band,
+      '④ 红线一：严禁 NSAIDs；近期干预：' + (txs.join('；') || '待补'),
+      '⑤ 首选送医：' + (er1 ? er1.name + ' ' + (er1.dept || '') + ' ' + (er1.doctor || '') + ' ' + (er1.phone || '') : '未设置')
+    ].join('\n');
+    state.erSummary = summary;
+
+    var body = '<div class="er-card-modal">' +
+      '<div class="er-banner">🚨 心悸胸闷、口周麻木、四肢无力、气促不能平卧或 24h 尿量骤减（<400 mL）请立即拨打 120！以下为客观交接卡（已排除私密记录）。</div>' +
+      '<div class="er-grid5">' +
+        '<div class="er-item"><span>① 患者与 AKI 诱因</span><strong>' + esc(p.name) + ' · ' + esc(p.tag || '') + '</strong><small>' + esc(p.meta.conditionNote || p.meta.stageLabel || '') + '</small></div>' +
+        '<div class="er-item"><span>② KDIGO 客观要素（SCr）</span><strong>基线 ' + esc(baseScr != null ? baseScr : '待补') + ' → 峰值 ' + esc(peak ? peak.value : '待补') + ' → 最新 ' + esc(last ? last.value : '待补') + ' μmol/L</strong><small>eGFR ' + esc(v(egfr, ' mL/min/1.73m²')) + '</small></div>' +
+        '<div class="er-item"><span>③ 红线二：血钾 / 酸碱 / 尿量</span><strong>K⁺ ' + esc(k ? k.value : '待补') + ' · HCO₃⁻ ' + esc(hco3 ? hco3.value : '待补') + ' · 尿量 ' + esc(urine ? urine.value : '待补') + ' mL</strong><small>透析红旗对照：' + esc(flags.band) + '</small></div>' +
+        '<div class="er-item"><span>④ 红线一：用药核对</span><strong>严禁 NSAIDs · 按 eGFR 核对经肾排泄药</strong><small>' + esc(txs.join('；') || '近期干预待补') + '</small></div>' +
+        '<div class="er-item"><span>⑤ 首选送医（TOP 1）</span><strong>' + (er1 ? '🏠❤️ ' + esc(er1.name) : '未设置首选送医') + '</strong><small>' + (er1 ? esc((er1.dept || '') + ' · ' + (er1.doctor || '') + ' · ' + (er1.phone || '')) + (er1.capabilityVerified ? ' · ✓ 能力已核' : ' · ⚠️ 未核能力') : '请前往「干预与双红线 → 应急医院和医生」配置') + '</small></div>' +
+      '</div>' +
+      '<div class="er-block"><strong>各救治组首选送医（TOP 1）</strong>' +
+        (primaries.length ? '<ul>' + primaries.map(function (h) { return '<li><span class="pill accent">' + esc(groupOf(h.group).label) + '</span> <strong>' + esc(h.name) + '</strong> · ' + esc(h.dept || '') + ' · <b>' + esc(h.phone || '') + '</b>' + (h.capabilityVerified ? ' <span class="pill ok">✓ 能力已核</span>' : ' <span class="pill warn">⚠️ 未核能力</span>') + '</li>'; }).join('') + '</ul>' : '<p class="muted">暂未设置。</p>') +
+      '</div>' +
+      '<div class="er-block"><strong>医生行动计划原话</strong><ul>' + (p.actionPlan || []).map(function (a) { return '<li>' + esc(a) + '</li>'; }).join('') + '</ul></div>' +
+      '<div class="toolbar"><button type="button" class="btn primary" data-action="copy-er-summary">复制 30 秒交接摘要</button><button type="button" class="btn" data-action="close-modal">关闭</button></div>' +
+    '</div>';
+    openModal('🚑 急诊医生 30 秒接手卡', body, true);
+  }
+
   function renderMain() {
     var main = document.getElementById('main');
     if (!main) return;
@@ -777,12 +1339,12 @@
     }
   }
 
-  function openModal(title, bodyHtml) {
+  function openModal(title, bodyHtml, wide) {
     var root = document.getElementById('modal-root');
     if (!root) return;
     root.hidden = false;
     root.innerHTML = '<div class="modal-backdrop" data-action="close-modal">' +
-      '<div class="modal" role="dialog" aria-modal="true" aria-label="' + esc(title) + '" onclick="event.stopPropagation()">' +
+      '<div class="modal' + (wide ? ' wide' : '') + '" role="dialog" aria-modal="true" aria-label="' + esc(title) + '">' +
         '<div class="modal-head"><h3>' + esc(title) + '</h3><button type="button" class="btn sm" data-action="close-modal">关闭</button></div>' +
         '<div class="modal-body">' + bodyHtml + '</div>' +
       '</div></div>';
@@ -855,18 +1417,146 @@
     if (repSub) { state.reportsSub = repSub.getAttribute('data-reports-sub'); renderMain(); return; }
     var mindSub = e.target.closest('[data-mind-sub]');
     if (mindSub) { state.mindSub = mindSub.getAttribute('data-mind-sub'); renderMain(); return; }
+    var careSub = e.target.closest('[data-care-sub]');
+    if (careSub) { state.careSub = careSub.getAttribute('data-care-sub'); renderMain(); return; }
 
     var actEl = e.target.closest('[data-action]');
     if (!actEl) return;
     var act = actEl.getAttribute('data-action');
 
-    if (act === 'close-modal') { closeModal(); return; }
+    if (act === 'close-modal') {
+      /* 背景遮罩只在点到遮罩本身时关闭；弹窗内部按钮（切换档案、复制交接摘要、关闭）可正常冒泡到 document 委托 */
+      if (actEl.classList.contains('modal-backdrop') && e.target !== actEl) return;
+      closeModal();
+      return;
+    }
+    if (act === 'open-er-card') { openErCard(currentProfile()); return; }
+    if (act === 'copy-er-summary') {
+      var sumTxt = state.erSummary || '';
+      if (global.navigator && navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(sumTxt).then(function () { toast('已复制 30 秒急诊交接摘要'); }).catch(function () { toast('剪贴板不可用，请手动抄录交接卡'); });
+      } else {
+        toast('剪贴板不可用，请手动抄录交接卡');
+      }
+      return;
+    }
+    if (act === 'jump-hospitals') {
+      state.page = 'care';
+      state.careSub = 'hospitals';
+      state.hospGroupFilter = actEl.getAttribute('data-group') || 'all';
+      renderMain();
+      return;
+    }
+    if (act === 'filter-hosp-group') {
+      state.hospGroupFilter = actEl.getAttribute('data-group') || 'all';
+      renderMain();
+      return;
+    }
+    if (act === 'toggle-hosp-verify') {
+      var vp = currentProfile();
+      var vh = findHospital(vp, actEl.getAttribute('data-hosp-id'));
+      if (!vh) return;
+      vh.capabilityVerified = Boolean(actEl.checked);
+      await persistEmergencyHospitals(vp, vh.capabilityVerified ? '已核实救治能力：' + vh.name : '已取消能力核实：' + vh.name);
+      return;
+    }
+    if (act === 'set-hosp-primary') {
+      var sp = currentProfile();
+      var sh = findHospital(sp, actEl.getAttribute('data-hosp-id'));
+      if (!sh) return;
+      if (!sh.capabilityVerified) {
+        renderMain();
+        toast('请先勾选「🔒 防送错医院救治能力强制打勾门禁」，再设为首选送医');
+        return;
+      }
+      var rest = ensureEmergencyHospitals(sp).filter(function (h) { return h.group === sh.group && h.id !== sh.id; }).sort(byRank);
+      sh.rank = 1;
+      rest.forEach(function (h, i) { h.rank = i + 2; });
+      await persistEmergencyHospitals(sp, '🏠❤️ 已设为首选送医：' + sh.name);
+      return;
+    }
+    if (act === 'move-hosp-up' || act === 'move-hosp-down') {
+      var mp = currentProfile();
+      var mh = findHospital(mp, actEl.getAttribute('data-hosp-id'));
+      if (!mh) return;
+      var grp = ensureEmergencyHospitals(mp).filter(function (h) { return h.group === mh.group; }).sort(byRank);
+      var pos = grp.indexOf(mh);
+      var to = act === 'move-hosp-up' ? pos - 1 : pos + 1;
+      if (to < 0 || to >= grp.length) { renderMain(); toast(to < 0 ? '已是本组第 1 位' : '已是本组最后一位'); return; }
+      var target = grp[to];
+      if (to === 0 && !mh.capabilityVerified) {
+        renderMain();
+        toast('未核实救治能力的医院不能排到 TOP 1（首选送医）');
+        return;
+      }
+      if (pos === 0 && !target.capabilityVerified) {
+        renderMain();
+        toast('下一位医院未核实救治能力，不能接替首选送医');
+        return;
+      }
+      grp[pos] = target;
+      grp[to] = mh;
+      grp.forEach(function (h, i) { h.rank = i + 1; });
+      await persistEmergencyHospitals(mp, '已调整「' + groupOf(mh.group).label + '」顺序');
+      return;
+    }
+    if (act === 'del-emerg-hospital') {
+      var dp = currentProfile();
+      var dh = findHospital(dp, actEl.getAttribute('data-hosp-id'));
+      if (!dh) return;
+      dp.emergencyHospitals = ensureEmergencyHospitals(dp).filter(function (h) { return h.id !== dh.id; });
+      normalizeGroupRanks(dp, dh.group);
+      await persistEmergencyHospitals(dp, '已删除应急医院：' + dh.name);
+      return;
+    }
+    if (act === 'add-emerg-hospital') { openHospitalForm(currentProfile(), null); return; }
+    if (act === 'edit-emerg-hospital') {
+      var ep = currentProfile();
+      openHospitalForm(ep, findHospital(ep, actEl.getAttribute('data-hosp-id')));
+      return;
+    }
+    if (act === 'score-mode') {
+      state.scoreMode = actEl.getAttribute('data-mode') === 'voice' ? 'voice' : 'manual';
+      renderMain();
+      return;
+    }
+    if (act === 'fill-voice-score-demo') {
+      state.voiceDraftText = VOICE_DEMO_TEXT;
+      renderMain();
+      toast('已填入急诊口述示例，点「保存并评分」解析入库');
+      return;
+    }
+    if (act === 'parse-save-voice-score') {
+      var vEl = document.getElementById('voice-score-input');
+      var vTxt = vEl ? vEl.value : state.voiceDraftText;
+      if (!String(vTxt || '').trim()) { toast('请先输入或填入急诊口述摘要'); return; }
+      state.voiceDraftText = vTxt;
+      var vpProf = currentProfile();
+      await saveUnifiedScore(vpProf, parseVoiceScoreText(vTxt, activeScoreInputs(vpProf)));
+      return;
+    }
+    if (act === 'save-unified-score') {
+      var up = currentProfile();
+      await saveUnifiedScore(up, activeScoreInputs(up));
+      return;
+    }
+    if (act === 'reset-unified-score') {
+      state.scoreDraft = defaultScoreInputs(currentProfile());
+      state.scoreSynced = true;
+      renderMain();
+      toast('已恢复档案已存值');
+      return;
+    }
     if (act === 'open-profiles') { openProfilesModal(); return; }
     if (act === 'switch-profile') {
       var key = actEl.getAttribute('data-key');
       if (state.profiles[key]) {
         state.activeProfileKey = key;
         state.selectedMetrics = key === 'aki-b' ? ['scr', 'urine_24h', 'edema_score'] : ['scr', 'potassium', 'oliguria_flag'];
+        state.scoreDraft = null;
+        state.scoreSynced = true;
+        state.voiceDraftText = '';
+        state.hospGroupFilter = 'all';
         closeModal();
         renderMain();
         toast('已切换至：' + state.profiles[key].name);
@@ -982,6 +1672,10 @@
   });
 
   document.addEventListener('change', function (e) {
+    if (e.target.form && e.target.form.id === 'unified-score-form') {
+      syncUnifiedScoreFromForm(e.target.form);
+      return;
+    }
     if (e.target.id === 'toggle-tx-lane') {
       state.showTxLane = e.target.checked;
       renderMain();
@@ -1016,10 +1710,60 @@
   });
 
   document.addEventListener('input', function (e) {
+    if (e.target.form && e.target.form.id === 'unified-score-form') {
+      syncUnifiedScoreFromForm(e.target.form);
+      return;
+    }
+    if (e.target.id === 'voice-score-input') {
+      state.voiceDraftText = e.target.value;
+      return;
+    }
     if (e.target.id === 'trial-kw') {
       state.searchKw = e.target.value;
       renderMain();
     }
+  });
+
+  document.addEventListener('dragstart', function (e) {
+    var card = e.target.closest && e.target.closest('[data-drag-hosp]');
+    if (!card) return;
+    state.dragHospId = card.getAttribute('data-drag-hosp');
+    if (e.dataTransfer) {
+      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setData('text/plain', state.dragHospId);
+    }
+  });
+
+  document.addEventListener('dragover', function (e) {
+    var card = e.target.closest && e.target.closest('[data-drag-hosp]');
+    if (card && state.dragHospId) e.preventDefault();
+  });
+
+  document.addEventListener('drop', async function (e) {
+    var card = e.target.closest && e.target.closest('[data-drag-hosp]');
+    if (!card || !state.dragHospId) return;
+    e.preventDefault();
+    var srcId = state.dragHospId;
+    var dstId = card.getAttribute('data-drag-hosp');
+    state.dragHospId = null;
+    if (!srcId || !dstId || srcId === dstId) return;
+    var p = currentProfile();
+    var src = findHospital(p, srcId), dst = findHospital(p, dstId);
+    if (!src || !dst || src.group !== dst.group) {
+      renderMain();
+      toast('仅支持同一救治组内拖拽调整 TOP 1–3 顺序');
+      return;
+    }
+    var grp = ensureEmergencyHospitals(p).filter(function (h) { return h.group === src.group; }).sort(byRank);
+    var from = grp.indexOf(src), to = grp.indexOf(dst);
+    grp.splice(to, 0, grp.splice(from, 1)[0]);
+    if (!grp[0].capabilityVerified) {
+      renderMain();
+      toast('未核实救治能力的医院不能排到 TOP 1（首选送医）');
+      return;
+    }
+    grp.forEach(function (h, i) { h.rank = i + 1; });
+    await persistEmergencyHospitals(p, '已拖拽调整「' + groupOf(src.group).label + '」顺序');
   });
 
   document.addEventListener('submit', async function (e) {
@@ -1028,6 +1772,41 @@
     e.preventDefault();
     var fd = new FormData(form);
     var p = currentProfile();
+
+    if (form.id === 'form-emerg-hospital') {
+      var hName = String(fd.get('name') || '').trim();
+      if (!hName) { toast('请填写医院名称'); return; }
+      var hList = ensureEmergencyHospitals(p);
+      var hGroup = String(fd.get('group') || 'nephro_crrt');
+      var distRaw = String(fd.get('distanceKm') || '').trim();
+      var fields = {
+        group: hGroup,
+        name: hName,
+        dept: String(fd.get('dept') || ''),
+        doctor: String(fd.get('doctor') || ''),
+        phone: String(fd.get('phone') || ''),
+        distanceKm: distRaw !== '' && isFinite(Number(distRaw)) ? Number(distRaw) : null,
+        note: String(fd.get('note') || ''),
+        capabilityVerified: fd.get('capabilityVerified') === '1'
+      };
+      var cur = state.editHospId ? findHospital(p, state.editHospId) : null;
+      if (cur) {
+        var oldGroup = cur.group;
+        Object.assign(cur, fields);
+        if (oldGroup !== hGroup) {
+          normalizeGroupRanks(p, oldGroup);
+          cur.rank = 99;
+        }
+        if (Number(cur.rank) === 1 && !cur.capabilityVerified && hList.filter(function (h) { return h.group === hGroup; }).length > 1) cur.rank = 99;
+      } else {
+        hList.push(Object.assign({ id: 'eh-' + Date.now().toString(36), rank: 99 }, fields));
+      }
+      normalizeGroupRanks(p, hGroup);
+      state.editHospId = '';
+      closeModal();
+      await persistEmergencyHospitals(p, '已保存应急医院：' + hName);
+      return;
+    }
 
     if (form.id === 'form-lab') {
       var code = fd.get('code');
@@ -1127,10 +1906,12 @@
           preferInterventional: false
         },
         actionPlan: ['请配置本机专用资料目录，并录入个人基线 SCr、eGFR、血钾或泌尿系超声排查记录。'],
-        workups: [], labs: [], treatments: [], questions: [], hospitals: [], reports: [], docs: [], savedTrials: [], journal: []
+        workups: [], labs: [], treatments: [], questions: [], hospitals: [], emergencyHospitals: [], scoreInputs: null, reports: [], docs: [], savedTrials: [], journal: []
       };
       state.profiles[newKey] = created;
       state.activeProfileKey = newKey;
+      state.scoreDraft = null;
+      state.scoreSynced = true;
       closeModal();
       renderMain();
       toast('已创建并切换至：' + name);

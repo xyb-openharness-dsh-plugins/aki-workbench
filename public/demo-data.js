@@ -3,8 +3,8 @@
   'use strict';
 
   var APP_INFO = {
-    version: 'v0.1.0',
-    build: '2026-11-27',
+    version: 'v0.2.0',
+    build: '2026-12-01',
     notice: '演示数据（合成示例）· 仅做第①层事实整理与第②层患者向解释 · 不作 KDIGO 分期裁定，不替代肾科/肿瘤科医生诊治'
   };
 
@@ -296,6 +296,19 @@
       docs: [
         { id: 'da-1', title: '肾内科住院出院小结原件.pdf', filePath: 'reports/2026-10-28-aki-discharge.pdf', mimeType: 'application/pdf', date: '2026-10-28' }
       ],
+      emergencyHospitals: [
+        { id: 'eh-a1', group: 'nephro_crrt', rank: 1, name: '示范市第一人民医院（示例）', dept: '肾内科 · 急诊 CRRT 血透室', doctor: '陈立群 主任', phone: '010-80001401', distanceKm: 4.2, capabilityVerified: true, note: '24h 急诊血透与床旁 CRRT · 可查急诊血气与血钾' },
+        { id: 'eh-a2', group: 'nephro_crrt', rank: 2, name: '示范区中心医院（示例）', dept: '急诊科 · 肾内科值班', doctor: '肾内科值班医生', phone: '010-80001402', distanceKm: 1.8, capabilityVerified: true, note: '夜间可做紧急血液透析，CRRT 须转诊' },
+        { id: 'eh-a3', group: 'uro_pcn', rank: 1, name: '示范泌尿专科医院（示例）', dept: '泌尿外科 · 超声介入室', doctor: '赵晓峰 医生', phone: '010-80001403', distanceKm: 9.6, capabilityVerified: false, note: '双 J 管置换 / 超声引导 PCN（周末急诊能力待电话核实）' },
+        { id: 'eh-a4', group: 'onc_nephro', rank: 1, name: '三甲医院肿瘤肾脏病联合门诊（示例）', dept: '肿瘤内科 · 肾内科 · 临床药师', doctor: '孙敏 主任', phone: '010-80001404', distanceKm: 6.5, capabilityVerified: true, note: '免疫治疗相关肾炎激素方案与肾毒性药物核对' },
+        { id: 'eh-a5', group: 'onc_nephro', rank: 2, name: '示范肿瘤医院（示例）', dept: '肿瘤内科急诊', doctor: '肿瘤内科值班', phone: '010-80001405', distanceKm: 12.3, capabilityVerified: false, note: '化疗方案与免疫治疗暂停记录可调阅' }
+      ],
+      scoreInputs: {
+        date: '2026-10-18',
+        scr: 246, baselineScr: 76, urine24h: 520, weightKg: 68, age: 62, sex: 'M',
+        potassium: 5.6, hco3: 18.2, bun: 18.9, urineNa: 42, plasmaNa: 138, urineCr: 3.6,
+        pulmonaryEdema: '0', rrtStarted: '0', diuretic: '0'
+      },
       savedTrials: [],
       journal: [
         { id: 'ja-1', date: '2026-11-24', mood: '稳步回落', note: '今天复查肌酐降到 118、血钾 4.3，24 小时尿量稳定在 1680 mL，脚踝水肿完全消退。', is_private: false },
@@ -455,6 +468,14 @@
       docs: [
         { id: 'db-1', title: '双 J 管置入与换管提醒卡.pdf', filePath: 'reports/2026-09-29-double-j-stent.pdf', mimeType: 'application/pdf', date: '2026-09-29' }
       ],
+      emergencyHospitals: [
+        { id: 'eh-b1', group: 'uro_pcn', rank: 1, name: '泌尿外科与肾科协同门诊（示例）', dept: '泌尿外科 · 双 J 管随访中心', doctor: '周明 主任', phone: '010-80002401', distanceKm: 5.1, capabilityVerified: true, note: '双 J 管堵塞/移位急诊置换 · 24h 超声介入 PCN' },
+        { id: 'eh-b2', group: 'uro_pcn', rank: 2, name: '示范市第二医院（示例）', dept: '泌尿外科急诊', doctor: '泌尿外科值班', phone: '010-80002402', distanceKm: 2.7, capabilityVerified: true, note: '可做急诊膀胱镜，PCN 须白天介入科' },
+        { id: 'eh-b3', group: 'uro_pcn', rank: 3, name: '示范妇产肿瘤医院（示例）', dept: '妇瘤科 · 泌尿会诊', doctor: '妇瘤科值班', phone: '010-80002403', distanceKm: 8.0, capabilityVerified: false, note: '盆腔肿瘤原发科室，泌尿急诊能力待核实' },
+        { id: 'eh-b4', group: 'nephro_crrt', rank: 1, name: '示范市第一人民医院（示例）', dept: '肾内科 · 急诊 CRRT 血透室', doctor: '陈立群 主任', phone: '010-80001401', distanceKm: 6.4, capabilityVerified: true, note: '24h 急诊血透与床旁 CRRT' },
+        { id: 'eh-b5', group: 'onc_nephro', rank: 1, name: '示范妇产肿瘤医院（示例）', dept: '妇瘤科 · 临床药师', doctor: '林芳 医生', phone: '010-80002405', distanceKm: 8.0, capabilityVerified: true, note: '增强 CT 造影剂与经肾排泄药物剂量核对' }
+      ],
+      scoreInputs: null,
       savedTrials: [],
       journal: [
         { id: 'jb-1', date: '2026-11-22', mood: '平稳恢复', note: '肌酐回到 92、尿量每天稳定在 1850 mL 左右，除了快走时下腹轻微异物感，日常起居基本恢复正常。', is_private: false },
@@ -462,6 +483,111 @@
       ]
     }
   };
+
+  var EMERGENCY_HOSPITAL_GROUPS = [
+    { key: 'nephro_crrt', label: '肾内科与急诊 CRRT 血透室组', short: '肾内/CRRT', capability: '24h 急诊血液透析或床旁 CRRT、急诊血气与血钾' },
+    { key: 'uro_pcn', label: '泌尿外科双 J 管与超声介入 PCN 组', short: '泌尿/PCN', capability: '急诊双 J 管置换或超声引导经皮肾造瘘（PCN）' },
+    { key: 'onc_nephro', label: '肿瘤肾病药物调整组', short: '肿瘤肾病', capability: '肿瘤药物暂停记录调阅、肾毒性药与经肾排泄药剂量核对' }
+  ];
+
+  var AKI_INTERVENTION_PATHWAYS = [
+    {
+      code: 'PRERENAL_FLUID',
+      badge: '路径 ① 肾前性',
+      title: '肾前性扩容与停肾毒药',
+      subtitle: '呕吐腹泻脱水、进食差、利尿剂/降压药过量导致肾灌注不足时的处置路径',
+      linkedGroup: 'nephro_crrt',
+      reminders: [
+        '记录近 48h 饮水、呕吐/腹泻次数与晨起体重，就诊时一并出示',
+        '主动告知正在服用的 NSAIDs、ACEI/ARB、利尿剂与造影检查安排，由医生决定是否暂停',
+        '补液速度与总量由医生按心肺情况决定，居家不自行大量灌水'
+      ],
+      doctorQuestions: [
+        '我这次肌酐升高是否与脱水或降压药有关？需要复查哪些指标确认？',
+        '恢复期哪些药物要按 eGFR 重新核对剂量？'
+      ],
+      dims: {
+        indication: '有容量丢失或灌注不足事实，尿钠低、BUN/SCr 偏高时常见（以医生判断为准）',
+        safetyRule: '红线一：严禁自服 NSAIDs；ACEI/ARB/利尿剂是否暂停由医生决定',
+        labThreshold: 'FENa <1% 常见于肾前性参考窗（用利尿剂时失真）',
+        renalRule: '补液后 24–72h 复查肌酐与尿量是否回升',
+        durationWindow: '通常数日内随灌注恢复而改善',
+        monitoringKey: '出入量、体重、血压、SCr、K⁺'
+      }
+    },
+    {
+      code: 'POSTRENAL_PCN_DJ',
+      badge: '路径 ② 肾后性',
+      title: '肾后性梗阻双 J 管 / PCN 经皮肾造瘘',
+      subtitle: '盆腔/腹膜后肿瘤外压、结石或双 J 管堵塞导致尿路梗阻时的解除梗阻路径',
+      linkedGroup: 'uro_pcn',
+      reminders: [
+        '突发尿量骤减、腰痛、发热寒战须立即急诊，警惕双 J 管堵塞/移位或感染',
+        '双 J 管留置者记好置入日期与更换倒计时（常见每 3 个月复查/更换）',
+        '解除梗阻后可能进入多尿期，须同步监测血钾、血钠与出入量'
+      ],
+      doctorQuestions: [
+        '本次梗阻适合逆行双 J 管还是超声引导 PCN？各自的风险是什么？',
+        '多尿期每天补液和电解质复查的频率是多少？'
+      ],
+      dims: {
+        indication: '超声/CT 显示肾盂积水或输尿管扩张，有外压或腔内梗阻事实',
+        safetyRule: '红线二：梗阻少尿期高钾风险高，严格限钾；发热须急诊排查梗阻性感染',
+        labThreshold: 'K⁺ ≥6.0 或少尿时须同步启动急诊评估',
+        renalRule: '解除梗阻后肌酐多快速回落，留意多尿期电解质',
+        durationWindow: '双 J 管定期更换；PCN 需造瘘管护理与定期换管',
+        monitoringKey: '超声积水程度、尿量、SCr、K⁺/Na⁺、体温'
+      }
+    },
+    {
+      code: 'INTRINSIC_IMMUNE',
+      badge: '路径 ③ 肾实质/免疫',
+      title: '肾实质 / 免疫性肾炎专科处置',
+      subtitle: '顺铂等肾小管毒性、免疫检查点抑制剂相关急性间质性肾炎（ICI-AIN）等肾实质损伤路径',
+      linkedGroup: 'onc_nephro',
+      reminders: [
+        '抗肿瘤药（顺铂、PD-1/PD-L1 单抗等）是否暂停或重启由肿瘤科与肾科共同决定',
+        '激素治疗期间记录每日剂量、血压、空腹血糖与感染征象',
+        '肾活检、激素起止与减量节奏均以医嘱原话为准'
+      ],
+      doctorQuestions: [
+        '是否需要肾活检明确肾损伤类型？',
+        '激素减量期间肌酐反弹时，应该怎样联系团队？'
+      ],
+      dims: {
+        indication: '已排除明显肾前/肾后因素，尿检有白细胞尿、蛋白尿或药物暴露事实',
+        safetyRule: '暂停可疑肾毒药物须医生决定；激素期防感染、控血糖',
+        labThreshold: 'FENa >2% 多见于肾实质损伤参考窗；UPCR 动态变化',
+        renalRule: '激素或停药后 1–4 周观察肌酐回落趋势',
+        durationWindow: '激素疗程常持续数周并逐步减量（遵医嘱）',
+        monitoringKey: 'SCr、eGFR、UPCR、尿沉渣、血糖、血压'
+      }
+    },
+    {
+      code: 'CRRT_DIALYSIS',
+      badge: '路径 ④ 急诊透析',
+      title: '高钾 / 酸中毒 / 肺水肿急诊 CRRT 透析',
+      subtitle: '难治性高钾、严重代谢性酸中毒、利尿无效的容量负荷/肺水肿或尿毒症并发症时的急诊肾替代路径',
+      linkedGroup: 'nephro_crrt',
+      reminders: [
+        '心悸、胸闷、口周麻木、四肢无力或气促不能平卧须立即拨打 120',
+        '优先送往具备 24h 急诊血透 / CRRT 能力的医院，避免二次转院',
+        '携带最近血钾、血气、肌酐报告与在用药清单交给急诊医生'
+      ],
+      doctorQuestions: [
+        '透析导管留置和护理有哪些注意事项？',
+        '肾功能恢复后，什么情况下可以停止透析（由肾科评估）？'
+      ],
+      dims: {
+        indication: '急诊透析红旗：K⁺ ≥6.0 难以纠正、HCO₃⁻ <15、少尿/无尿、肺水肿等（以医生判断为准）',
+        safetyRule: '红线二：高钾期严禁高钾饮食与低钠代盐；导管部位防感染',
+        labThreshold: 'K⁺ ≥6.0 mmol/L、HCO₃⁻ <15 mmol/L、24h 尿量 <400 mL',
+        renalRule: '透析期间每日评估尿量恢复与肌酐基线',
+        durationWindow: 'CRRT 连续数日至数周，按恢复情况转间断透析或停止',
+        monitoringKey: '血钾、血气、容量与肺部体征、导管部位'
+      }
+    }
+  ];
 
   var FICTIONAL_TRIALS = [
     {
@@ -515,6 +641,8 @@
     METRIC_DEFS: METRIC_DEFS,
     PROFILES: PROFILES,
     FICTIONAL_TRIALS: FICTIONAL_TRIALS,
+    EMERGENCY_HOSPITAL_GROUPS: EMERGENCY_HOSPITAL_GROUPS,
+    AKI_INTERVENTION_PATHWAYS: AKI_INTERVENTION_PATHWAYS,
     REAL_SAMPLE_TRIALS: REAL_SAMPLE_TRIALS,
     SNAPSHOT_META: SNAPSHOT_META,
     clone: clone

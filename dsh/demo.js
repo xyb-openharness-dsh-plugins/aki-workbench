@@ -2,6 +2,7 @@ import { readFileSync, existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
+import { writeProfileFactJson, FACT_EMERGENCY_HOSPITALS, FACT_UNIFIED_SCORE } from '../lib/db.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -64,6 +65,12 @@ export function seedDemoIfEmpty(db) {
     for (const h of p.hospitals || []) {
       db.prepare(`INSERT INTO hospitals (profile_key, name, role_label, note) VALUES (?, ?, ?, ?)`)
         .run(p.profileKey, h.name || '', h.role || '', h.note || '');
+    }
+    if (Array.isArray(p.emergencyHospitals) && p.emergencyHospitals.length) {
+      writeProfileFactJson(db, p.profileKey, FACT_EMERGENCY_HOSPITALS, p.emergencyHospitals, 'demo');
+    }
+    if (p.scoreInputs && typeof p.scoreInputs === 'object') {
+      writeProfileFactJson(db, p.profileKey, FACT_UNIFIED_SCORE, p.scoreInputs, 'demo');
     }
     for (const r of p.reports || []) {
       db.prepare(`INSERT INTO reports (profile_key, title, reported_on, report_type, status_label, source, is_private) VALUES (?, ?, ?, ?, ?, ?, 0)`)

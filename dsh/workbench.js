@@ -3,6 +3,7 @@ import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DB_FILE } from '../lib/identity.js';
 import { openStore, getSetting, setSetting, isUnsafeRootDir } from './store.js';
+import { writeProfileFactJson, FACT_EMERGENCY_HOSPITALS, FACT_UNIFIED_SCORE } from '../lib/db.mjs';
 import { seedDemoIfEmpty } from './demo.js';
 import { readBootstrap, synthId, trialMatch as queryTrials } from './readmodels.js';
 import {
@@ -16,7 +17,7 @@ import { extractObservationCandidates } from './extract.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
-export const ENTRY_KINDS = ['workup', 'lab', 'treatment', 'question', 'hospital', 'report', 'doc', 'mind'];
+export const ENTRY_KINDS = ['workup', 'lab', 'treatment', 'question', 'hospital', 'report', 'doc', 'mind', 'emergency_hospitals', 'unified_score'];
 
 export class Workbench {
   constructor({ root, dbPath, tokenFile, env } = {}) {
@@ -118,6 +119,38 @@ export class Workbench {
       const res = this.db.prepare(`INSERT INTO mind_entries (profile_key, kind, author_role, recorded_on, body, impact, is_private) VALUES (?, ?, ?, ?, ?, ?, ?)`)
         .run(profileKey, data.kind || 'feel', data.role || '患者', data.date || today, data.text || '', data.impact || '', data.is_private ? 1 : 0);
       return { ok: true, id: synthId('mind', res.lastInsertRowid) };
+    }
+    if (kind === 'emergency_hospitals') {
+      const list = Array.isArray(data.hospitals) ? data.hospitals : (Array.isArray(data) ? data : []);
+      const clean = list.filter((h) => h && String(h.name || '').trim()).map((h, i) => ({
+        id: String(h.id || `eh-${Date.now().toString(36)}-${i}`),
+        group: String(h.group || 'nephro_crrt'),
+        rank: Number(h.rank) || (i + 1),
+        name: String(h.name || '').trim(),
+        dept: String(h.dept || ''),
+        doctor: String(h.doctor || ''),
+        phone: String(h.phone || ''),
+        distanceKm: h.distanceKm === '' || h.distanceKm == null || !Number.isFinite(Number(h.distanceKm)) ? null : Number(h.distanceKm),
+        capabilityVerified: Boolean(h.capabilityVerified),
+        note: String(h.note || '')
+      }));
+      writeProfileFactJson(this.db, profileKey, FACT_EMERGENCY_HOSPITALS, clean, 'user');
+      return { ok: true, kind, count: clean.length };
+    }
+    if (kind === 'unified_score') {
+      const inputs = data.inputs && typeof data.inputs === 'object' ? data.inputs : {};
+      writeProfileFactJson(this.db, profileKey, FACT_UNIFIED_SCORE, { ...inputs, savedOn: inputs.date || today }, 'user');
+      let savedLabs = 0;
+      for (const l of Array.isArray(data.labsToSave) ? data.labsToSave : []) {
+        if (!l || !l.code) continue;
+        const def = this.db.prepare('SELECT unit, ref_range FROM metric_defs WHERE code = ?').get(String(l.code));
+        const val = Number(l.value);
+        if (!def || !Number.isFinite(val)) continue;
+        this.db.prepare(`INSERT INTO lab_results (profile_key, code, value, unit, measured_on, org, method, ref_range, drug_note, source, is_private) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`)
+          .run(profileKey, String(l.code), val, def.unit || '', l.date || inputs.date || today, l.org || '患者自录', l.method || '统一评分录入', def.ref_range || '', '', '统一评分联动');
+        savedLabs++;
+      }
+      return { ok: true, kind, savedLabs };
     }
     throw new Error(`不支持的记录类型: ${kind}`);
   }

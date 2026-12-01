@@ -24,6 +24,16 @@ export const FILES = [
   'buttons-pill-system.css'
 ];
 
+/* v0.2.0 版本/日期锚点：原型字面量必须与 VERSION 同步（字面量约定 B，check-version-literal 反查页面）。
+   改版时先改 VERSION，再同步原型 index.html / app.js 三处字面量与下方 BUILD_DATE。 */
+const VERSION = readFileSync(join(ROOT, 'VERSION'), 'utf8').trim();
+const VERSION_DISPLAY = `v${VERSION}`;
+const BUILD_DATE = '2026-12-01';
+const CHIP_ANCHOR = `aria-label="查看版本号">${VERSION_DISPLAY}</button>`;
+const FOOT_ANCHOR = `<b id="footer-ver">${VERSION_DISPLAY}</b><em id="app-build">${BUILD_DATE}</em>`;
+const APPINFO_ANCHOR = `var APP_INFO = { version: '${VERSION_DISPLAY}', build: '${BUILD_DATE}' };`;
+const ER_BTN_ANCHOR = '<button type="button" class="pill-btn danger" id="btn-er-card" data-action="open-er-card">🚑 急诊医生接手卡</button>';
+
 function sub(src, oldStr, newStr, label) {
   if (!src.includes(oldStr)) throw new Error(`migrate-public 替换未命中：${label}`);
   return src.replace(oldStr, () => newStr);
@@ -68,6 +78,9 @@ function transformHtml(html) {
     '<title>小护肾宝（AkiPal）· 急性肾损伤工作台</title>\n  <meta name="robots" content="noindex,nofollow">',
     'noindex'
   );
+  out = sub(out, CHIP_ANCHOR, CHIP_ANCHOR, `版本徽标锚点 ${VERSION_DISPLAY}`);
+  out = sub(out, FOOT_ANCHOR, FOOT_ANCHOR, `页脚版本/日期锚点 ${VERSION_DISPLAY} ${BUILD_DATE}`);
+  out = sub(out, ER_BTN_ANCHOR, ER_BTN_ANCHOR, '顶栏急诊医生接手卡按钮');
   out = sub(out, '<script>window.SHOW_STYLE_PICKER = true;</script>', '<script>window.SHOW_STYLE_PICKER = false;</script>', 'SHOW_STYLE_PICKER');
   out = sub(out, '  <script src="style-picker.js"></script>\n', '', 'remove style-picker.js');
   if (out.includes('style-picker.js') || out.includes('SHOW_STYLE_PICKER = true')) {
@@ -77,6 +90,7 @@ function transformHtml(html) {
 }
 
 function transformApp(js) {
+  sub(js, APPINFO_ANCHOR, APPINFO_ANCHOR, `APP_INFO 版本/日期锚点 ${VERSION_DISPLAY} ${BUILD_DATE}`);
   return js + BOOT_BLOCK;
 }
 

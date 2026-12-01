@@ -3,6 +3,7 @@ import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openTrialSnapshotDb } from './store.js';
 import { loadDemoData } from './demo.js';
+import { JSON_FACT_KEYS, FACT_EMERGENCY_HOSPITALS, FACT_UNIFIED_SCORE, readProfileFactJson } from '../lib/db.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -79,7 +80,12 @@ export function readBootstrap(db, rootDir = ROOT) {
     const pk = s.profile_key;
     const facts = db.prepare('SELECT fact_key, fact_value FROM profile_facts WHERE profile_key = ? ORDER BY rowid').all(pk);
     const meta = JSON.parse(s.meta_json || '{}');
-    for (const f of facts) meta[f.fact_key] = f.fact_value;
+    for (const f of facts) {
+      if (JSON_FACT_KEYS.includes(f.fact_key)) continue;
+      meta[f.fact_key] = f.fact_value;
+    }
+    const emergencyHospitals = readProfileFactJson(db, pk, FACT_EMERGENCY_HOSPITALS, []);
+    const scoreInputs = readProfileFactJson(db, pk, FACT_UNIFIED_SCORE, null);
 
     const workups = db.prepare('SELECT rowid, recorded_on AS date, category, title, baseline_scr, etiology_axis, trigger_factor, imaging_finding, urinalysis_note, result_summary AS result, status_label AS status, source FROM aki_workups WHERE profile_key = ? ORDER BY rowid DESC').all(pk)
       .map((r) => ({ ...r, id: synthId('workup', r.rowid) }));
@@ -112,6 +118,8 @@ export function readBootstrap(db, rootDir = ROOT) {
       treatments,
       questions,
       hospitals,
+      emergencyHospitals: Array.isArray(emergencyHospitals) ? emergencyHospitals : [],
+      scoreInputs: scoreInputs && typeof scoreInputs === 'object' ? scoreInputs : null,
       reports,
       docs,
       mind,

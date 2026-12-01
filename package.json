@@ -1,6 +1,6 @@
 {
   "name": "@xyb-community/aki-workbench",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "急性肾损伤（AKI · CX-008）患者与照护者工作台：KDIGO客观要素与三因排查、NSAIDs与高钾双红线、肌酐/eGFR/血钾趋势、激素与梗阻解除泳道及临床研究匹配",
   "private": true,
   "type": "module",
